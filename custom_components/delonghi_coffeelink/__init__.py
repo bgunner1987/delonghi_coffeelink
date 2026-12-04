@@ -27,7 +27,12 @@ from .coordinator import DelonghiCoordinator, async_send_to_all
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.BUTTON]
+PLATFORMS: list[Platform] = [
+    Platform.SENSOR,
+    Platform.BINARY_SENSOR,
+    Platform.BUTTON,
+    Platform.SWITCH,
+]
 
 BEVERAGE_KEYS = [b[1] for b in BEVERAGES]
 

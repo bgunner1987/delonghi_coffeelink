@@ -2,6 +2,41 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.22] - 2026-12-04
+
+### Added
+- **Power switch** (`switch.<machine>_power`, "Ein/Aus" in German). Turning it
+  on sends Wake, turning it off sends Standby, and its state follows Machine
+  Status, so the usual setup of an `input_boolean` plus one automation sending
+  the commands and another syncing the helper back is no longer needed. While a
+  command is in flight, and for up to 7 minutes after it was sent, the switch
+  shows the request instead of snapping back to the last published status: the
+  Eletta publishes its status only every few minutes and a cloud-session
+  connect before a command can itself take minutes. As soon as Machine Status
+  agrees, or the hold runs out, the machine's own status is shown again. A
+  command that fails is forgotten at once and its error is raised.
+
+### Fixed
+- **A command issued while a cloud-session connect was running was silently
+  dropped (regression in 0.3.21).** Callers joining the in-flight connect
+  returned as soon as it finished without sending their own command, so a
+  Standby pressed during a Wake's connect was lost and the machine woke up
+  although the last request was to stay off. The connect task now only
+  establishes the session; every caller then sends its own command, in the
+  order issued. Only a repeat of the *same* command that is already queued is
+  not sent twice. A caller that is cancelled while waiting (an automation in
+  `mode: restart`) no longer sends its stale command.
+- **Failed connects looked like successful commands.** A connect that timed
+  out or failed, and any command issued during the following retry backoff,
+  returned normally - the button press "succeeded", nothing was sent, and only
+  a DEBUG line said so. Both now raise a translated error
+  (`cloud_session_failed`, `cloud_session_backoff`) that Home Assistant shows,
+  and an automation can react to.
+- A connect started while poll data still showed no session holder no longer
+  fails when the machine in fact still holds our recent session, and a session
+  that was released early is re-registered instead of failing the command.
+- Mixed CRLF/LF line endings in five files normalised to LF.
+
 ## [0.3.21] - 2026-09-10
 
 ### Fixed

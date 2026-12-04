@@ -88,6 +88,9 @@
       "cloud_session_app_id": { "name": "ID cloudové relace" },
       "last_captured_command": { "name": "Poslední zachycený příkaz" }
     },
+    "switch": {
+      "power": { "name": "Zapnutí/vypnutí" }
+    },
     "button": {
       "start_espresso": { "name": "Espresso" },
       "start_coffee": { "name": "Coffee" },
@@ -184,6 +187,12 @@
   "exceptions": {
     "machine_offline": {
       "message": "{name} je v cloudu De'Longhi offline a nemůže přijímat příkazy. Zkontrolujte, zda je kávovar připojen k elektrické síti a k Wi-Fi (aplikace Coffee Link), a zkuste to znovu."
+    },
+    "cloud_session_failed": {
+      "message": "{name} nepotvrdil cloudovou relaci, proto příkaz nebyl odeslán. Kávovar nebo cloud De'Longhi právě neodpovídá; zkuste to za chvíli znovu."
+    },
+    "cloud_session_backoff": {
+      "message": "Poslední pokus o cloudovou relaci s {name} selhal, proto příkaz nebyl odeslán. Zkuste to znovu za {seconds} s."
     }
   }
 }

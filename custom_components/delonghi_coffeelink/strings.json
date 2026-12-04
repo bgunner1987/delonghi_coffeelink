@@ -164,6 +164,11 @@
         "name": "Last Captured Command"
       }
     },
+    "switch": {
+      "power": {
+        "name": "Power"
+      }
+    },
     "button": {
       "start_espresso": {
         "name": "Espresso"
@@ -318,6 +323,12 @@
   "exceptions": {
     "machine_offline": {
       "message": "{name} is offline on the De'Longhi cloud and cannot receive commands. Check that the machine is powered at the mains and connected to Wi-Fi (Coffee Link app), then try again."
+    },
+    "cloud_session_failed": {
+      "message": "{name} did not confirm a cloud session, so the command was not sent. The machine or the De'Longhi cloud is not responding right now; try again shortly."
+    },
+    "cloud_session_backoff": {
+      "message": "The last cloud session attempt for {name} failed, so the command was not sent. Try again in {seconds} s."
     }
   }
 }

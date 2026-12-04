@@ -22,6 +22,11 @@ Any DeLonghi coffee machine exposed by the Coffee Link mobile app through Ayla N
 
 - 21 beverage buttons (Espresso, Cappuccino, Latte Macchiato, Hot Water, Tea, etc.)
 - **Wake** and **Standby** buttons (power the machine on / off remotely)
+- **Power switch** (on = awake, off = standby) that sends Wake/Standby itself
+  and follows Machine Status - no helper and no sync automations needed. It
+  keeps showing what you asked for while the command is on its way and for up
+  to 7 minutes after it was sent (the Eletta can take that long to report),
+  then shows the machine's own status again
 - Counters sensors (total beverages, per-drink counters, descale status)
 - **Machine Status** (standby, ready, rinsing, dispensing...) and **Connection
   Status** sensors, plus **Last Connected** - when the machine established its

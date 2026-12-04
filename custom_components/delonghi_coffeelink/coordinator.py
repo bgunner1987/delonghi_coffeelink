@@ -106,6 +106,15 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._session_cold_task: asyncio.Task[None] | None = None
         self._session_connect_failures = 0
         self._session_retry_not_before = 0.0
+        # Commands currently waiting for a session, by kind ("wake", "standby",
+        # "beverage:01:1", ...). A repeat of a command that is already queued
+        # behind the in-flight connect adds nothing and is not sent twice; a
+        # *different* command is never dropped (see _with_cloud_session).
+        self._session_waiting_kinds: set[str] = set()
+        # Serializes command writes on cloud-session machines, so commands that
+        # were queued behind one connect reach the cloud in the order they were
+        # issued (wake, then standby - never the other way round).
+        self._command_send_lock = asyncio.Lock()
         if self.profile.uses_cloud_session:
             self._last_seen_app_id: int | None = None
         else:
@@ -364,9 +373,11 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # NOT register a session — that would block the official Coffee Link app
     # while HA is idle. After an HA command the machine keeps app_id for ~300 s
     # (protocol limit); Coffee Link may be temporarily blocked until timeout.
-    # The cold path is represented by one tracked task. Button/service handlers
-    # await that task, and concurrent callers join it instead of starting a
-    # second handshake or returning early into a retry loop.
+    # The cold path is represented by one tracked connect task. Every caller
+    # (the one that started it and any that arrive meanwhile) awaits it and then
+    # sends ITS OWN command, so a command issued during a connect is never
+    # silently dropped. A connect that fails raises a visible error instead of
+    # returning as if the command had been sent.
     # ------------------------------------------------------------------ #
 
     @property
@@ -566,7 +577,11 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
 
     async def _join_session_cold_task(self) -> bool:
-        """Wait for the one in-flight connect/command task, if present."""
+        """Wait for the one in-flight connect task, if present.
+
+        Returns True once a connect that was in flight has landed; raises the
+        connect's error if it failed. The caller then sends its own command.
+        """
         task = self._session_cold_task
         if task is None or task.done():
             return False
@@ -579,6 +594,17 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # machine-level connect. Unload cancels the tracked task explicitly.
         await asyncio.shield(task)
         return True
+
+    def _session_error(self, key: str, **placeholders: str) -> HomeAssistantError:
+        """A translated, user-visible cloud-session error for this machine."""
+        return HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key=key,
+            translation_placeholders={
+                "name": self.device.name or self.device.dsn,
+                **placeholders,
+            },
+        )
 
     def _update_session_from_props(self, props: dict[str, Any]) -> None:
         """Parse app_id from poll data; must never break the poll."""
@@ -683,75 +709,59 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         return app_id
 
-    async def _cold_connect_then(
-        self, send_fn: Callable[[], Awaitable[None]]
-    ) -> None:
+    async def _cold_connect(self) -> None:
+        """Establish (or re-confirm) our cloud session; raise if it cannot be.
+
+        Sends nothing to the machine except the session registration itself:
+        every caller sends its own command once this has landed.
+        """
         current_task = asyncio.current_task()
         try:
-            try:
-                # The task is the primary single-flight guard. Keep the lock as
-                # a second invariant around the actual machine/DSN handshake so
-                # even a future direct caller cannot create parallel POSTs.
-                async with self._session_connect_lock:
-                    if not self._session_is_fresh(None):
-                        app_id = await self._read_app_id(live=True)
-                        self._revert_foreign_app_id_if_session_clear(app_id)
-                        _LOGGER.debug(
-                            "Cold cloud session connect starting dsn=%s "
-                            "(app_id before=%s)",
-                            self.device.dsn,
-                            app_id,
+            # The task is the primary single-flight guard. Keep the lock as a
+            # second invariant around the actual machine/DSN handshake so even
+            # a future direct caller cannot create parallel POSTs.
+            async with self._session_connect_lock:
+                app_id, fetch_ok = await self._fetch_app_id_live()
+                if (
+                    fetch_ok
+                    and app_id == self._integration_app_id
+                    and self._last_connect_at + CONNECT_REFRESH_INTERVAL > time.time()
+                ):
+                    # Still ours and recent: nothing to register.
+                    self._session_confirmed = True
+                else:
+                    self._revert_foreign_app_id_if_session_clear(app_id)
+                    _LOGGER.debug(
+                        "Cold cloud session connect starting dsn=%s "
+                        "(app_id before=%s)",
+                        self.device.dsn,
+                        app_id,
+                    )
+                    posted_app_id = await self._post_cloud_session()
+                    await asyncio.sleep(CONNECT_SETTLE_DELAY)
+                    if not await self._wait_for_session_confirmed(posted_app_id):
+                        self._record_session_connect_failure(
+                            f"Cloud session connect timed out after "
+                            f"{CONNECT_CONFIRM_TIMEOUT}s; command not sent"
                         )
-                        posted_app_id = await self._post_cloud_session()
-                        await asyncio.sleep(CONNECT_SETTLE_DELAY)
-                        if not await self._wait_for_session_confirmed(posted_app_id):
-                            self._record_session_connect_failure(
-                                f"Cloud session connect timed out after "
-                                f"{CONNECT_CONFIRM_TIMEOUT}s"
-                            )
-                            return
-                        self._last_connect_at = time.time()
-                    elif not self._session_confirmed:
-                        app_id, fetch_ok = await self._fetch_app_id_live()
-                        if not fetch_ok or app_id != self._integration_app_id:
-                            self._record_session_connect_failure(
-                                "Warm cloud session could not be confirmed"
-                            )
-                            return
-            except Exception:  # noqa: BLE001 - never send after connect failure
-                self._record_session_connect_failure(
-                    "Cloud session connect failed", exc_info=True
-                )
-                return
-
+                        raise self._session_error("cloud_session_failed")
+                    self._last_connect_at = time.time()
             self._reset_session_connect_backoff()
-            # The session handshake can take minutes (CONNECT_CONFIRM_TIMEOUT),
-            # so the reachability checked when the command was queued may no
-            # longer hold. Re-check at the point of writing.
-            self._ensure_machine_reachable()
-            await send_fn()
-        except Exception:  # noqa: BLE001 - background command errors are surfaced in logs
-            _LOGGER.warning(
-                "Command failed after cloud session connect for dsn=%s",
-                self.device.dsn,
-                exc_info=True,
+        except (HomeAssistantError, asyncio.CancelledError):
+            raise
+        except Exception as err:  # noqa: BLE001 - never send after connect failure
+            self._record_session_connect_failure(
+                "Cloud session connect failed; command not sent", exc_info=True
             )
+            raise self._session_error("cloud_session_failed") from err
         finally:
             if self._session_cold_task is current_task:
                 self._session_cold_task = None
 
-    async def _with_cloud_session(
-        self, send_fn: Callable[[], Awaitable[None]]
-    ) -> None:
-        if not self.profile.uses_cloud_session or not self.connected_property:
-            await send_fn()
-            return
-
-        # This check intentionally precedes _read_app_id(): duplicate callers
-        # used to perform another resilient cloud GET before discovering the
-        # active task, which made an external repeat loop show up roughly at the
-        # HTTP retry cadence. Waiting here also keeps sequential service callers
-        # inside the original operation instead of immediately trying again.
+    async def _ensure_cloud_session(self) -> None:
+        """Return once a session for our app id is live; raise if it is not."""
+        # This check intentionally precedes _read_app_id(): a caller arriving
+        # during a connect joins it instead of doing another cloud GET first.
         if await self._join_session_cold_task():
             return
 
@@ -774,13 +784,11 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._integration_app_id = app_id
             self._last_connect_at = time.time()
             self._reset_session_connect_backoff()
-            await send_fn()
             return
 
         if self._session_is_fresh(app_id):
             _LOGGER.debug("Cloud session warm cache hit for dsn=%s", self.device.dsn)
             self._reset_session_connect_backoff()
-            await send_fn()
             return
 
         # A task may have been created while _read_app_id() yielded.
@@ -789,13 +797,15 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         retry_in = self._session_retry_not_before - time.monotonic()
         if retry_in > 0:
-            _LOGGER.debug(
-                "Cloud session connect backoff active for dsn=%s; "
-                "next attempt in %.1fs",
+            _LOGGER.warning(
+                "Refusing a command for dsn=%s for another %.0fs: the last cloud "
+                "session connect failed (refused loudly, not dropped silently)",
                 self.device.dsn,
                 retry_in,
             )
-            return
+            raise self._session_error(
+                "cloud_session_backoff", seconds=str(max(1, round(retry_in)))
+            )
 
         _LOGGER.debug(
             "Scheduling cloud session connect for dsn=%s (confirm timeout=%ds)",
@@ -803,11 +813,48 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             CONNECT_CONFIRM_TIMEOUT,
         )
         task = self.hass.async_create_background_task(
-            self._cold_connect_then(send_fn),
+            self._cold_connect(),
             "delonghi cloud session cold connect",
         )
         self._session_cold_task = task
         await asyncio.shield(task)
+
+    async def _with_cloud_session(
+        self, send_fn: Callable[[], Awaitable[None]], kind: str = "command"
+    ) -> None:
+        """Run ``send_fn`` behind a live cloud session (ECAM models).
+
+        ``kind`` identifies the command ("wake", "standby", ...). While one
+        command of a kind is waiting for the session, a repeat of the same kind
+        just waits for that one; any other command waits for the same connect
+        and is then sent itself, in the order it was issued. A caller that is
+        cancelled before its turn (an automation restarted because the user
+        changed their mind) does not send its stale command.
+        """
+        if not self.profile.uses_cloud_session or not self.connected_property:
+            await send_fn()
+            return
+
+        if kind in self._session_waiting_kinds:
+            _LOGGER.debug(
+                "%s already queued for dsn=%s; not sending it twice",
+                kind,
+                self.device.dsn,
+            )
+            await self._join_session_cold_task()
+            return
+
+        self._session_waiting_kinds.add(kind)
+        try:
+            await self._ensure_cloud_session()
+            async with self._command_send_lock:
+                # The session handshake can take minutes (CONNECT_CONFIRM_TIMEOUT),
+                # so the reachability checked when the command was issued may no
+                # longer hold. Re-check at the point of writing.
+                self._ensure_machine_reachable()
+                await send_fn()
+        finally:
+            self._session_waiting_kinds.discard(kind)
 
     # ------------------------------------------------------------------ #
     # Command sniffer
@@ -1081,7 +1128,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.client.async_set_property_value(self.device.dsn, prop, value)
             await self.async_request_refresh()
 
-        await self._with_cloud_session(_do)
+        await self._with_cloud_session(_do, f"beverage:{beverage_id:02x}:{action}")
 
     async def async_send_wake(self) -> None:
         """Send the WAKE / power-on command to bring the machine out of standby."""
@@ -1106,7 +1153,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self.client.async_set_property_value(self.device.dsn, prop, value)
                 await self.async_request_refresh()
 
-            await self._with_cloud_session(_do)
+            await self._with_cloud_session(_do, "wake")
             return
 
         async def _do() -> None:
@@ -1114,7 +1161,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             value = self._wake_command_value()
             await self._send_property_command(value, "WAKE cmd")
 
-        await self._with_cloud_session(_do)
+        await self._with_cloud_session(_do, "wake")
 
     def _learned_device_signature(self) -> bytes | None:
         """The 4-byte per-device signature carried by learned app frames (the
@@ -1154,14 +1201,14 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self.client.async_set_property_value(self.device.dsn, prop, value)
                 await self.async_request_refresh()
 
-            await self._with_cloud_session(_do)
+            await self._with_cloud_session(_do, "standby")
             return
 
         async def _do() -> None:
             value = self._standby_command_value()
             await self._send_property_command(value, "STANDBY cmd")
 
-        await self._with_cloud_session(_do)
+        await self._with_cloud_session(_do, "standby")
 
     async def async_send_raw(self, value: str) -> None:
         """Send a raw base64 command on the resolved command channel (advanced).
@@ -1187,7 +1234,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.client.async_set_property_value(self.device.dsn, prop, value)
             await self.async_request_refresh()
 
-        await self._with_cloud_session(_do)
+        await self._with_cloud_session(_do, f"raw:{value}")
 
 
 async def async_send_to_all(

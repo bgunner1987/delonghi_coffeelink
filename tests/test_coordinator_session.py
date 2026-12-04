@@ -72,6 +72,20 @@ class _StubCoordinator:
         return None
 
 
+class _StubCoordinatorEntity:
+    """helpers.update_coordinator.CoordinatorEntity, recording state writes."""
+
+    def __init__(self, coordinator) -> None:
+        self.coordinator = coordinator
+        self.state_writes = 0
+
+    def __class_getitem__(cls, item):  # CoordinatorEntity[DelonghiCoordinator]
+        return cls
+
+    def async_write_ha_state(self) -> None:
+        self.state_writes += 1
+
+
 class _StubHomeAssistantError(Exception):
     """exceptions.HomeAssistantError, with the translation kwargs HA accepts."""
 
@@ -99,7 +113,16 @@ def _install_stubs() -> None:
     storage.Store = _StubStore
     upd = types.ModuleType("homeassistant.helpers.update_coordinator")
     upd.DataUpdateCoordinator = _StubCoordinator
+    upd.CoordinatorEntity = _StubCoordinatorEntity
     upd.UpdateFailed = type("UpdateFailed", (Exception,), {})
+    switch = types.ModuleType("homeassistant.components.switch")
+    switch.SwitchEntity = object
+    config_entries = types.ModuleType("homeassistant.config_entries")
+    config_entries.ConfigEntry = object
+    device_registry = types.ModuleType("homeassistant.helpers.device_registry")
+    device_registry.DeviceInfo = dict
+    entity_platform = types.ModuleType("homeassistant.helpers.entity_platform")
+    entity_platform.AddEntitiesCallback = object
     for name, mod in (
         ("homeassistant", types.ModuleType("homeassistant")),
         ("homeassistant.core", core),
@@ -107,6 +130,11 @@ def _install_stubs() -> None:
         ("homeassistant.helpers", types.ModuleType("homeassistant.helpers")),
         ("homeassistant.helpers.storage", storage),
         ("homeassistant.helpers.update_coordinator", upd),
+        ("homeassistant.components", types.ModuleType("homeassistant.components")),
+        ("homeassistant.components.switch", switch),
+        ("homeassistant.config_entries", config_entries),
+        ("homeassistant.helpers.device_registry", device_registry),
+        ("homeassistant.helpers.entity_platform", entity_platform),
     ):
         sys.modules[name] = mod
 
@@ -133,6 +161,8 @@ const = _load("const", "const.py")
 cb = _load("command_builder", "command_builder.py")
 ac = _load("ayla_client", "ayla_client.py")
 coordinator = _load("coordinator", "coordinator.py")
+power = _load("power", "power.py")
+switch_platform = _load("switch", "switch.py")
 
 COFFEE_FRAME = "DQ+D8AIDAQBuAgMnAQa/qWp4qtoAxYYh"
 COFFEE_SIGNATURE = bytes.fromhex("00c58621")
@@ -476,13 +506,17 @@ def test_connect_exception_resets_in_progress_state(monkeypatch):
         client.fail_posts = 1
         coord = _session_coord(client)
 
-        await coord.async_send_wake()
+        # A failed connect is an error the caller sees, never a silent success.
+        with pytest.raises(_StubHomeAssistantError) as err:
+            await coord.async_send_wake()
+        assert err.value.translation_key == "cloud_session_failed"
 
         assert client.post_calls == 1
         assert client.writes == []
         assert coord._session_cold_task is None
         assert coord._session_connect_failures == 1
         assert coord._session_retry_not_before > time.monotonic()
+        assert coord._session_waiting_kinds == set()
 
     asyncio.run(_run())
 
@@ -497,7 +531,9 @@ def test_connect_timeout_resets_in_progress_state(monkeypatch):
         client.block_confirmation = True
         coord = _session_coord(client)
 
-        await coord.async_send_wake()
+        with pytest.raises(_StubHomeAssistantError) as err:
+            await coord.async_send_wake()
+        assert err.value.translation_key == "cloud_session_failed"
 
         assert client.post_calls == 1
         assert client.writes == []
@@ -517,12 +553,16 @@ def test_connect_retry_is_throttled_then_allowed(monkeypatch, caplog):
         client.fail_posts = 1
         coord = _session_coord(client)
 
-        await coord.async_send_wake()
+        with pytest.raises(_StubHomeAssistantError):
+            await coord.async_send_wake()
         retry_delay = coord._session_retry_not_before - time.monotonic()
         assert retry_delay > 5
 
-        # A repeat at the former five-second cadence cannot POST again.
-        await coord.async_send_wake()
+        # A repeat at the former five-second cadence cannot POST again - and
+        # says so, instead of returning as if the wake had been sent.
+        with pytest.raises(_StubHomeAssistantError) as err:
+            await coord.async_send_wake()
+        assert err.value.translation_key == "cloud_session_backoff"
         assert client.post_calls == 1
         failure_warnings = [
             record
@@ -562,6 +602,157 @@ def test_shutdown_cancels_and_awaits_in_progress_connect(monkeypatch):
         assert isinstance(result[0], asyncio.CancelledError)
         assert coord._session_cold_task is None
         assert coord._session_connect_failures == 0
+
+    asyncio.run(_run())
+
+
+def _power_params(value: str) -> str | None:
+    return cb.decode_command(value).get("params")
+
+
+def test_a_different_command_during_a_connect_is_sent_not_dropped(monkeypatch):
+    """Wake, then standby while the wake's connect is still running.
+
+    The old coalescing returned the second caller as soon as the first
+    connect finished, so its standby was silently lost and the machine woke
+    up although the last thing asked of it was to go to standby.
+    """
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        client = _SessionClient()
+        client.release_post.clear()
+        coord = _session_coord(client)
+
+        wake = asyncio.create_task(coord.async_send_wake())
+        await client.post_started.wait()
+        standby = asyncio.create_task(coord.async_send_standby())
+        await asyncio.sleep(0)
+        assert client.post_calls == 1
+
+        client.release_post.set()
+        await asyncio.gather(wake, standby)
+
+        assert client.post_calls == 1
+        # Issued order is kept: wake first, standby last.
+        assert [_power_params(value) for _d, _p, value in client.writes] == [
+            const.POWER_WAKE_PARAMS.hex(" "),
+            const.POWER_STANDBY_PARAMS.hex(" "),
+        ]
+        assert coord._session_waiting_kinds == set()
+
+    asyncio.run(_run())
+
+
+def test_a_cancelled_caller_does_not_send_its_stale_command(monkeypatch):
+    """An automation restarted mid-connect must not fire its old command."""
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        client = _SessionClient()
+        client.release_post.clear()
+        coord = _session_coord(client)
+
+        wake = asyncio.create_task(coord.async_send_wake())
+        await client.post_started.wait()
+        wake.cancel()
+        standby = asyncio.create_task(coord.async_send_standby())
+        await asyncio.sleep(0)
+
+        client.release_post.set()
+        await standby
+        result = await asyncio.gather(wake, return_exceptions=True)
+
+        assert isinstance(result[0], asyncio.CancelledError)
+        assert client.post_calls == 1
+        assert [_power_params(value) for _d, _p, value in client.writes] == [
+            const.POWER_STANDBY_PARAMS.hex(" "),
+        ]
+        assert coord._session_waiting_kinds == set()
+
+    asyncio.run(_run())
+
+
+def test_a_failed_connect_reaches_every_waiting_caller(monkeypatch):
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        client = _SessionClient()
+        client.release_post.clear()
+        client.fail_posts = 1
+        coord = _session_coord(client)
+
+        wake = asyncio.create_task(coord.async_send_wake())
+        await client.post_started.wait()
+        standby = asyncio.create_task(coord.async_send_standby())
+        await asyncio.sleep(0)
+
+        client.release_post.set()
+        results = await asyncio.gather(wake, standby, return_exceptions=True)
+
+        assert all(isinstance(r, _StubHomeAssistantError) for r in results)
+        assert client.writes == []
+        assert coord._session_waiting_kinds == set()
+
+    asyncio.run(_run())
+
+
+def test_an_orphaned_failed_connect_is_not_reported_as_unretrieved(monkeypatch):
+    """Every caller cancelled, then the connect fails: no asyncio complaint.
+
+    asyncio.shield marks the inner task's exception as retrieved when its outer
+    future is cancelled, and every caller awaits the connect through shield -
+    this pins that, so nobody "fixes" it with a done-callback later.
+    """
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        complaints: list[dict] = []
+        loop.set_exception_handler(lambda _loop, ctx: complaints.append(ctx))
+
+        client = _SessionClient()
+        client.release_post.clear()
+        client.fail_posts = 1
+        coord = _session_coord(client)
+
+        wake = asyncio.create_task(coord.async_send_wake())
+        await client.post_started.wait()
+        task = coord._session_cold_task
+        wake.cancel()
+        await asyncio.wait({wake})
+        # The cancelled caller's traceback still references the connect task.
+        del wake
+
+        client.release_post.set()
+        # asyncio.wait, not gather: gather would retrieve the exception itself
+        # and hide whether anything else does.
+        await asyncio.wait({task})
+        del task
+        import gc
+
+        gc.collect()
+        await asyncio.sleep(0)
+        assert complaints == []
+
+    asyncio.run(_run())
+
+
+def test_a_session_still_held_by_us_is_not_posted_again(monkeypatch):
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        client = _SessionClient()
+        coord = _session_coord(client)
+        await coord.async_send_wake()
+        assert client.post_calls == 1
+
+        # Cached poll data lags behind (still says 0), but the machine itself
+        # reports our id and the registration is recent: no second POST.
+        coord.data = {const.APP_ID_PROPERTY: {"value": 0}}
+        await coord.async_send_standby()
+        assert client.post_calls == 1
+        assert len(client.writes) == 2
 
     asyncio.run(_run())
 
@@ -1076,3 +1267,124 @@ def test_the_last_connected_sensor_is_registered_on_every_machine():
     assert "entities.append(DelonghiLastConnectedSensor(coord))" in source
     assert 'super().__init__(coord, "last_connected", "mdi:clock-outline")' in source
     assert "self.coordinator.device.connected_at" in source
+
+
+# --- on/off switch ----------------------------------------------------------
+#
+# The switch replaces an input_boolean plus two automations. These cases run it
+# against the real coordinator send paths, cloud session included.
+
+STANDBY_MONITOR = {"status": 0, "status_name": "standby"}
+
+
+def test_switch_on_sends_wake_and_shows_on_while_the_machine_catches_up(monkeypatch):
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        client = _SessionClient()
+        coord = _session_coord(client)
+        coord.monitor = dict(STANDBY_MONITOR)
+        entity = switch_platform.DelonghiPowerSwitch(coord)
+        assert entity.is_on is False
+        assert entity._attr_unique_id == "AC000W046513715_power"
+
+        await entity.async_turn_on()
+
+        params = [_power_params(value) for _d, _p, value in client.writes]
+        # Standby was published, so the deep-standby nudge goes first.
+        assert params == [
+            const.POWER_SESSION_REFRESH_PARAMS.hex(" "),
+            const.POWER_WAKE_PARAMS.hex(" "),
+        ]
+        # Machine Status still says standby: the switch shows the request.
+        assert entity.is_on is True
+        assert entity.extra_state_attributes == {
+            "machine_status": "standby",
+            "requested": "on",
+        }
+        # The machine reports in: the request is settled.
+        coord.monitor = {"status": 7, "status_name": "ready"}
+        assert entity.is_on is True
+        assert entity.extra_state_attributes["requested"] is None
+
+    asyncio.run(_run())
+
+
+def test_switch_off_sends_standby(monkeypatch):
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        client = _SessionClient()
+        coord = _session_coord(client)
+        coord.monitor = {"status": 7, "status_name": "ready"}
+        entity = switch_platform.DelonghiPowerSwitch(coord)
+
+        await entity.async_turn_off()
+
+        assert [_power_params(v) for _d, _p, v in client.writes] == [
+            const.POWER_STANDBY_PARAMS.hex(" ")
+        ]
+        assert entity.is_on is False
+
+    asyncio.run(_run())
+
+
+def test_switch_does_not_claim_a_wake_that_failed(monkeypatch):
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        client = _SessionClient()
+        client.fail_posts = 1
+        coord = _session_coord(client)
+        coord.monitor = dict(STANDBY_MONITOR)
+        entity = switch_platform.DelonghiPowerSwitch(coord)
+
+        with pytest.raises(_StubHomeAssistantError):
+            await entity.async_turn_on()
+
+        assert client.writes == []
+        assert entity.is_on is False
+        assert entity.extra_state_attributes["requested"] is None
+
+    asyncio.run(_run())
+
+
+def test_switch_refuses_an_offline_machine_and_stays_off():
+    client = _RecordingClient()
+    coord = _coord("DL-striker-cb", "Offline", client=client)
+    coord.monitor = dict(STANDBY_MONITOR)
+    entity = switch_platform.DelonghiPowerSwitch(coord)
+
+    with pytest.raises(_StubHomeAssistantError) as err:
+        asyncio.run(entity.async_turn_on())
+
+    assert err.value.translation_key == "machine_offline"
+    assert client.writes == []
+    assert entity.is_on is False
+
+
+def test_switch_shows_the_request_during_a_long_connect(monkeypatch):
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        client = _SessionClient()
+        client.release_post.clear()
+        coord = _session_coord(client)
+        coord.monitor = dict(STANDBY_MONITOR)
+        entity = switch_platform.DelonghiPowerSwitch(coord)
+
+        turning_on = asyncio.create_task(entity.async_turn_on())
+        await client.post_started.wait()
+        assert entity.is_on is True  # no snap-back while the session connects
+        assert client.writes == []
+
+        client.release_post.set()
+        await turning_on
+        assert entity.is_on is True
+
+    asyncio.run(_run())
+
+
+def test_the_switch_platform_is_set_up():
+    source = (PKG_DIR / "__init__.py").read_text(encoding="utf-8")
+    assert "Platform.SWITCH" in source

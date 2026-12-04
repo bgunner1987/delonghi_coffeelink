@@ -226,7 +226,7 @@ INFO_SENSORS = [
     (["software_version"], "software_version", "Software Version", "mdi:chip"),
 ]
 
-PLATFORMS = ["sensor", "binary_sensor", "button"]
+PLATFORMS = ["sensor", "binary_sensor", "button", "switch"]
 
 # Service names
 SERVICE_SEND_RAW_COMMAND = "send_raw_command"
