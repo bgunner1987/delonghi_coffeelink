@@ -6,14 +6,18 @@
         "description": "Gib die Zugangsdaten deines Coffee-Link-Kontos ein. Es sind dieselben, die du in der mobilen Coffee-Link-App verwendest.",
         "data": {
           "email": "E-Mail",
-          "password": "Passwort"
+          "password": "Passwort",
+          "region": "Region"
+        },
+        "data_description": {
+          "region": "Wo Ihr Coffee-Link-Konto erstellt wurde. Wählen Sie Nordamerika für ein Konto aus den USA oder Kanada."
         }
       }
     },
     "error": {
       "invalid_auth": "Ungültige E-Mail-Adresse oder ungültiges Passwort.",
       "cannot_connect": "Verbindung zur DeLonghi-Cloud fehlgeschlagen.",
-      "no_devices": "In diesem Konto wurden keine DeLonghi-Geräte gefunden.",
+      "no_devices": "Auf diesem Konto wurde in der gewählten Region keine De'Longhi-Maschine gefunden. Wenn die Coffee-Link-App Ihre Maschine anzeigt, versuchen Sie die andere Region.",
       "unknown": "Unerwarteter Fehler."
     },
     "abort": {
@@ -23,16 +27,16 @@
   "entity": {
     "sensor": {
       "total_beverages": {
-        "name": "Getränke gesamt"
+        "name": "Schwarze Getränke gesamt"
       },
       "total_espresso": {
         "name": "Espresso gesamt"
       },
       "total_milk_drinks": {
-        "name": "Milchgetränke gesamt"
+        "name": "Kaffee-Milch-Getränke gesamt"
       },
       "total_water": {
-        "name": "Wasserbezüge gesamt"
+        "name": "Reine Milchgetränke gesamt"
       },
       "total_espresso_alt": {
         "name": "Espresso (alternativ) gesamt"
@@ -162,6 +166,21 @@
       },
       "last_captured_command": {
         "name": "Zuletzt mitgeschnittener Befehl"
+      },
+      "total_other_beverages": {
+        "name": "Sonstige Getränke gesamt"
+      },
+      "total_cortado": {
+        "name": "Cortado gesamt"
+      },
+      "total_long_black": {
+        "name": "Long Black gesamt"
+      },
+      "total_mug_to_go": {
+        "name": "Mug to Go gesamt"
+      },
+      "monitor_published": {
+        "name": "Status zuletzt gesendet"
       }
     },
     "switch": {
@@ -244,6 +263,9 @@
       },
       "dump_recipes": {
         "name": "Rezept-Datenpunkte protokollieren"
+      },
+      "set_profile": {
+        "name": "Profil {profile}"
       }
     },
     "binary_sensor": {
@@ -294,6 +316,12 @@
     }
   },
   "selector": {
+    "region": {
+      "options": {
+        "eu": "Europa",
+        "us": "Nordamerika (USA, Kanada)"
+      }
+    },
     "beverage": {
       "options": {
         "espresso": "Espresso",
@@ -329,6 +357,24 @@
     },
     "cloud_session_backoff": {
       "message": "Der letzte Verbindungsversuch zu {name} ist fehlgeschlagen, daher wurde der Befehl nicht gesendet. Versuchen Sie es in {seconds} s erneut."
+    },
+    "no_machine_configured": {
+      "message": "Es ist keine De'Longhi-Maschine eingerichtet, an die dieser Befehl gehen könnte."
+    },
+    "target_required": {
+      "message": "Zu diesem Konto gehören mehrere Maschinen ({machines}); der Befehl muss angeben, welche gemeint ist. Wählen Sie ein Gerät als Ziel der Aktion - sonst ginge er an alle."
+    },
+    "target_not_a_machine": {
+      "message": "{device} ist keine von dieser Integration verwaltete De'Longhi-Kaffeemaschine. Verfügbare Maschinen: {machines}."
+    },
+    "machine_unavailable": {
+      "message": "{device} ist zwar eine De'Longhi-Maschine, aber ihr Konto ist derzeit nicht geladen, daher kann der Befehl nicht gesendet werden. Verfügbare Maschinen: {machines}."
+    },
+    "target_matched_no_machine": {
+      "message": "Das Ziel dieser Aktion enthält keine De'Longhi-Kaffeemaschine. Verfügbare Maschinen: {machines}."
+    },
+    "unknown_profile": {
+      "message": "{name} hat kein Benutzerprofil {profile}. Profile, die diese Maschine bereitstellt: {known}."
     }
   }
 }

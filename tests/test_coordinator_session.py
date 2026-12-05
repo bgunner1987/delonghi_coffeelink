@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import datetime as dt
 import importlib.util
-import json
+import json as jsonlib
 import logging
 import sys
 import time
@@ -61,6 +62,8 @@ class _StubCoordinator:
         self.name = name
         self.update_interval = update_interval
         self.data: dict | None = None
+        # What CoordinatorEntity.available reads; a failed poll clears it.
+        self.last_update_success = True
 
     def __class_getitem__(cls, item):  # DataUpdateCoordinator[dict[str, Any]]
         return cls
@@ -104,6 +107,31 @@ class _FakeHass:
         return asyncio.create_task(target, name=name)
 
 
+class _StubCoordinatorEntity:
+    """helpers.update_coordinator.CoordinatorEntity.
+
+    Only the part under test is reproduced: HA's own class ties `available` to
+    the coordinator's last poll, which is exactly what button.py overrides.
+    """
+
+    def __init__(self, coordinator, context=None) -> None:
+        self.coordinator = coordinator
+
+    def __class_getitem__(cls, item):  # CoordinatorEntity[DelonghiCoordinator]
+        return cls
+
+    @property
+    def available(self) -> bool:
+        return self.coordinator.last_update_success
+
+
+class _StubButtonEntity:
+    """components.button.ButtonEntity - a bare base; the _attr_* are plain."""
+
+    _attr_has_entity_name = False
+    name = None  # Entity.name, read by the press-time log line
+
+
 def _install_stubs() -> None:
     core = types.ModuleType("homeassistant.core")
     core.HomeAssistant = object
@@ -115,26 +143,33 @@ def _install_stubs() -> None:
     upd.DataUpdateCoordinator = _StubCoordinator
     upd.CoordinatorEntity = _StubCoordinatorEntity
     upd.UpdateFailed = type("UpdateFailed", (Exception,), {})
-    switch = types.ModuleType("homeassistant.components.switch")
-    switch.SwitchEntity = object
+    # The entity platforms: button.py is loaded here too, so its imports resolve.
+    button_mod = types.ModuleType("homeassistant.components.button")
+    button_mod.ButtonEntity = _StubButtonEntity
     config_entries = types.ModuleType("homeassistant.config_entries")
     config_entries.ConfigEntry = object
+    ha_const = types.ModuleType("homeassistant.const")
+    ha_const.EntityCategory = types.SimpleNamespace(DIAGNOSTIC="diagnostic", CONFIG="config")
+    switch = types.ModuleType("homeassistant.components.switch")
+    switch.SwitchEntity = object
     device_registry = types.ModuleType("homeassistant.helpers.device_registry")
     device_registry.DeviceInfo = dict
     entity_platform = types.ModuleType("homeassistant.helpers.entity_platform")
     entity_platform.AddEntitiesCallback = object
     for name, mod in (
         ("homeassistant", types.ModuleType("homeassistant")),
+        ("homeassistant.components", types.ModuleType("homeassistant.components")),
+        ("homeassistant.components.button", button_mod),
+        ("homeassistant.config_entries", config_entries),
+        ("homeassistant.const", ha_const),
         ("homeassistant.core", core),
         ("homeassistant.exceptions", exceptions),
         ("homeassistant.helpers", types.ModuleType("homeassistant.helpers")),
-        ("homeassistant.helpers.storage", storage),
-        ("homeassistant.helpers.update_coordinator", upd),
-        ("homeassistant.components", types.ModuleType("homeassistant.components")),
-        ("homeassistant.components.switch", switch),
-        ("homeassistant.config_entries", config_entries),
         ("homeassistant.helpers.device_registry", device_registry),
         ("homeassistant.helpers.entity_platform", entity_platform),
+        ("homeassistant.helpers.storage", storage),
+        ("homeassistant.helpers.update_coordinator", upd),
+        ("homeassistant.components.switch", switch),
     ):
         sys.modules[name] = mod
 
@@ -163,6 +198,7 @@ ac = _load("ayla_client", "ayla_client.py")
 coordinator = _load("coordinator", "coordinator.py")
 power = _load("power", "power.py")
 switch_platform = _load("switch", "switch.py")
+button = _load("button", "button.py")
 
 COFFEE_FRAME = "DQ+D8AIDAQBuAgMnAQa/qWp4qtoAxYYh"
 COFFEE_SIGNATURE = bytes.fromhex("00c58621")
@@ -769,6 +805,7 @@ SEND_CALLS = (
     ("standby", lambda coord: coord.async_send_standby()),
     ("beverage start", lambda coord: coord.async_send_beverage(0x01, const.ACTION_START)),
     ("beverage stop", lambda coord: coord.async_send_beverage(0x10, const.ACTION_STOP)),
+    ("profile", lambda coord: coord.async_send_profile(1)),
 )
 # Both families: the Soul synthesizes its frames, the Eletta replays learned ones
 # behind a cloud session. Neither may reach the cloud while the machine is gone.
@@ -1088,13 +1125,15 @@ def test_a_corrupt_blob_never_breaks_the_poll():
 
 
 class _FakeResponse:
-    def __init__(self, payload) -> None:
+    def __init__(self, payload, status: int = 200, content_type: str = "application/json") -> None:
         self._payload = payload
-        self.status = 200
-        self.content_type = "application/json"
+        self.status = status
+        self.content_type = content_type
 
     async def text(self):
-        return json.dumps(self._payload)
+        if isinstance(self._payload, str):
+            return self._payload
+        return jsonlib.dumps(self._payload)
 
     async def __aenter__(self):
         return self
@@ -1104,12 +1143,39 @@ class _FakeResponse:
 
 
 class _FakeSession:
-    """aiohttp.ClientSession.request(), enough for async_get_devices."""
+    """aiohttp.ClientSession, enough for the client's read paths.
 
-    def __init__(self, payload) -> None:
+    ``timeout`` is accepted and recorded rather than ignored: every Ayla call is
+    supposed to carry one, and a stub that silently swallowed the argument would
+    let that guarantee rot.
+    """
+
+    def __init__(self, payload, responses: list | None = None) -> None:
         self._payload = payload
+        self.timeouts: list = []
+        self._responses = list(responses or [])
+        self.calls: list[tuple[str, str]] = []
 
-    def request(self, method, url, **kwargs):
+    def request(self, method, url, headers=None, json=None, data=None,
+                timeout=None):
+        """Every Ayla read goes through ``_request_json`` -> ``request()``.
+
+        A canned list of responses lets a test replay a gateway error followed
+        by a good answer; ``timeout`` is recorded here too, since this is now
+        the call site that carries it for the polling paths.
+        """
+        self.timeouts.append(timeout)
+        self.calls.append((method, url))
+        if self._responses:
+            return self._responses.pop(0)
+        return _FakeResponse(self._payload)
+
+    def get(self, url, headers=None, timeout=None):
+        self.timeouts.append(timeout)
+        return _FakeResponse(self._payload)
+
+    def post(self, url, timeout=None, **kwargs):
+        self.timeouts.append(timeout)
         return _FakeResponse(self._payload)
 
 
@@ -1211,7 +1277,7 @@ def test_every_machine_is_attempted_before_the_error_surfaces():
 
     with pytest.raises(ac.CloudError):
         asyncio.run(
-            coordinator.async_send_to_all(
+            coordinator.async_send_to_each(
                 [boom, ok_a, ok_b], lambda coord: coord.async_send_wake()
             )
         )
@@ -1226,7 +1292,7 @@ def test_a_cloud_error_is_not_swallowed():
 
     with pytest.raises(ac.AuthError):
         asyncio.run(
-            coordinator.async_send_to_all([boom], lambda coord: coord.async_send_wake())
+            coordinator.async_send_to_each([boom], lambda coord: coord.async_send_wake())
         )
 
 
@@ -1236,7 +1302,7 @@ def test_the_offline_refusal_still_surfaces_through_the_fan_out():
 
     with pytest.raises(_StubHomeAssistantError) as err:
         asyncio.run(
-            coordinator.async_send_to_all(
+            coordinator.async_send_to_each(
                 [offline, online], lambda coord: coord.async_send_wake()
             )
         )
@@ -1250,7 +1316,7 @@ def test_nothing_is_raised_when_every_machine_takes_it():
     coords = [_coord("DL-millcore", client=_RecordingClient()) for _ in range(3)]
 
     asyncio.run(
-        coordinator.async_send_to_all(coords, lambda coord: coord.async_send_wake())
+        coordinator.async_send_to_each(coords, lambda coord: coord.async_send_wake())
     )
 
     assert [len(coord.client.writes) for coord in coords] == [1, 1, 1]
@@ -1388,3 +1454,1005 @@ def test_switch_shows_the_request_during_a_long_connect(monkeypatch):
 def test_the_switch_platform_is_set_up():
     source = (PKG_DIR / "__init__.py").read_text(encoding="utf-8")
     assert "Platform.SWITCH" in source
+
+
+# --- machine beverage catalogue (catalog.py, wired into the poll) ------------
+
+catalog = _load("catalog", "catalog.py")
+
+
+def _blob(family: bytes, payload: bytes) -> str:
+    """A well-formed machine blob: d0 <len> <family> <payload> <crc16>."""
+    body = family + payload
+    frame = bytes([const.CMD_RESPONSE_PREFIX, len(body) + 3]) + body
+    frame += cb.crc16_aug_ccitt(frame).to_bytes(2, "big")
+    return base64.b64encode(frame).decode("ascii")
+
+
+#: A machine declaring one custom slot (0xe6) with a per-profile recipe for it.
+SLOT_PROPS = {
+    "d028_rec_custom_1": {
+        "value": _blob(
+            catalog.FAMILY_DESCRIPTOR,
+            bytes([0xE6, catalog.TAG_COFFEE_ML, 0, 20, 0, 80, 0, 120]),
+        )
+    },
+    "d200_1_cstm_recipe_01": {
+        "value": _blob(
+            catalog.FAMILY_PROFILE_RECIPE,
+            bytes([1, 0xE6, catalog.TAG_COFFEE_ML, 0x00, 0x50, catalog.TAG_INTENSITY, 3]),
+        )
+    },
+}
+
+
+def _slot_frame(bev_id: int = 0xE6) -> str:
+    """A frame the *app* would send for a saved recipe: its own recipe bytes.
+
+    Not ``build_beverage_command`` defaults - those are bytes this integration
+    could have produced itself, which the sniffer refuses to learn on purpose
+    (it would replace the "teach me from the app" prompt with a frame the
+    machine ignores).
+    """
+    return cb.encode_command(
+        cb.build_eletta_beverage_command(bev_id, 0x03, bytes.fromhex("01 00 50 02 03"))
+    )
+
+
+def test_a_poll_builds_the_catalogue_from_the_properties_it_already_has():
+    """No extra request: discovery is a pure function of the poll's own result."""
+    client = _PollingClient(props=dict(SLOT_PROPS))
+    coord = _coord("DL-millcore", client=client)
+    assert coord.catalog is None
+
+    asyncio.run(coord._async_update_data())
+
+    assert coord.catalog is not None
+    assert 0xE6 in coord.catalog["beverages"]
+    assert coord.catalog["beverages"][0xE6]["defined"] is True
+    assert client.writes == [], "reading the catalogue must never write to the machine"
+
+
+def test_an_unchanged_poll_does_not_rebuild_the_catalogue():
+    """The fingerprint is what keeps the parse off the polls where nothing moved."""
+    client = _PollingClient(props=dict(SLOT_PROPS))
+    coord = _coord("DL-millcore", client=client)
+    asyncio.run(coord._async_update_data())
+    first = coord.catalog
+
+    asyncio.run(coord._async_update_data())
+    assert coord.catalog is first, "same bytes must not re-parse"
+
+    # A recipe edited on the machine must be picked up, though - a cache that
+    # cannot see a change is the failure mode this project keeps being bitten by.
+    client.props = dict(SLOT_PROPS)
+    client.props["d200_1_cstm_recipe_01"] = {
+        "value": _blob(
+            catalog.FAMILY_PROFILE_RECIPE,
+            bytes([1, 0xE6, catalog.TAG_COFFEE_ML, 0x00, 0x64, catalog.TAG_INTENSITY, 3]),
+        )
+    }
+    asyncio.run(coord._async_update_data())
+    assert coord.catalog is not first
+    assert coord.catalog["beverages"][0xE6]["profiles"][1][catalog.TAG_COFFEE_ML] == 0x64
+
+
+def test_a_poll_with_no_readable_blobs_keeps_the_catalogue_it_had():
+    """A blank poll must never look like a machine that lost its recipes."""
+    client = _PollingClient(props=dict(SLOT_PROPS))
+    coord = _coord("DL-millcore", client=client)
+    asyncio.run(coord._async_update_data())
+    known = coord.catalog
+
+    client.props = {"software_version": {"value": "Millcore_demo 2.0.0"}}
+    asyncio.run(coord._async_update_data())
+    assert coord.catalog is known
+
+
+def test_a_broken_catalogue_never_breaks_the_poll(monkeypatch):
+    """Diagnostic-grade, like the monitor decode: the poll must still return."""
+    client = _PollingClient(props=dict(SLOT_PROPS))
+    coord = _coord("DL-millcore", client=client)
+    monkeypatch.setattr(
+        coordinator, "build_catalog", lambda props: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+    props = asyncio.run(coord._async_update_data())
+    assert props == SLOT_PROPS
+    assert coord.catalog is None
+
+
+def test_a_saved_recipe_frame_is_learned_because_the_machine_declares_it():
+    """The bug: pressing "Perso 1" in the official app had its frame discarded.
+
+    0xe6 is not in the hardcoded beverage list, so the only bytes that could
+    ever reproduce that drink were dropped in silence. The catalogue built from
+    the same poll is what makes the frame learnable.
+    """
+    frame = _slot_frame()
+    coord = _coord("DL-striker-cb")
+    _capture(coord, frame)
+    assert coord.learned_start_frames == {}, "without a catalogue, still dropped"
+
+    coord = _coord("DL-striker-cb")
+    coord.catalog = catalog.build_catalog(SLOT_PROPS)
+    _capture(coord, frame)
+    assert coord.learned_start_frames == {0xE6: frame}
+    assert coord._store.saves == 1, "and it is persisted, so it survives a restart"
+
+
+def test_the_catalogue_is_built_before_the_frame_is_sniffed():
+    """Ordering matters: a slot brewed on this very poll must be learnable now.
+
+    If _update_catalog ran after _sniff_app_traffic, the first press of a saved
+    recipe would always be lost and only the second would stick.
+    """
+    frame = _slot_frame()
+    # Poll 1: the channel is seen for the first time (never a capture, by
+    # design) and the machine has not published the slot yet.
+    client = _PollingClient(
+        props={"app_data_request": {"value": "AA==", "data_updated_at": "t0"}}
+    )
+    coord = _coord("DL-striker-cb", client=client)
+    coord.command_property = "app_data_request"
+    asyncio.run(coord._async_update_data())
+    assert coord.catalog is None
+
+    # Poll 2 brings the slot declaration and the frame together. Build the
+    # catalogue after sniffing and this first press is lost.
+    client.props = dict(SLOT_PROPS)
+    client.props["app_data_request"] = {"value": frame, "data_updated_at": "t1"}
+    asyncio.run(coord._async_update_data())
+    assert coord.learned_start_frames == {0xE6: frame}
+
+
+def test_an_id_no_one_declares_is_still_refused():
+    """Widening the gate must not turn it into no gate at all."""
+    frame = _slot_frame(bev_id=0x7F)
+    coord = _coord("DL-striker-cb")
+    coord.catalog = catalog.build_catalog(SLOT_PROPS)
+    _capture(coord, frame)
+    assert coord.learned_start_frames == {}
+
+# --- Soul monitor-session keepalive (#14) -----------------------------------
+#
+# The field failure these pin down: on a PrimaDonna Soul (ECAM610.55,
+# DL-millcore, ADA 1.5.3) `d302_monitor` had not moved in five days while the
+# machine was in daily use, so Machine Status read `standby` throughout. Every
+# poll succeeded and `connection_status` stayed `Online` - the stale value was in
+# the cloud. The Soul publishes its monitor blob only when an app session is
+# written to `device_connected`, and that happened once, at setup. Counters kept
+# flowing the whole time, which is exactly what made it invisible.
+
+def _soul_poll_props():
+    props = _monitor_props(d302_monitor=SOUL_MONITOR_BLOB)
+    props["device_connected"] = {"value": "1788209091"}
+    return props
+
+
+def _keepalives(client):
+    return [w for w in client.writes if w[1] == "device_connected"]
+
+
+def test_a_soul_poll_refreshes_the_monitor_session():
+    """Without this write the machine simply stops publishing its status."""
+    client = _PollingClient(props=_soul_poll_props())
+    coord = _coord("DL-millcore", client=client)
+
+    asyncio.run(coord._async_update_data())
+
+    assert coord.connected_property == "device_connected"
+    assert len(_keepalives(client)) == 1
+    # A plain unix timestamp - NOT the base64(ts + app_id) blob that ECAM's
+    # app_device_connected takes (ayla_client.async_post_cloud_session). The two
+    # payloads are not interchangeable.
+    value = _keepalives(client)[0][2]
+    assert isinstance(value, int)
+    assert abs(value - int(time.time())) < 5
+
+
+def test_the_keepalive_is_rate_limited():
+    """Two polls inside one interval must still cost exactly one write."""
+    client = _PollingClient(props=_soul_poll_props())
+    coord = _coord("DL-millcore", client=client)
+
+    asyncio.run(coord._async_update_data())
+    asyncio.run(coord._async_update_data())
+
+    assert len(_keepalives(client)) == 1
+
+
+def test_the_keepalive_comes_round_again_once_the_interval_lapses():
+    client = _PollingClient(props=_soul_poll_props())
+    coord = _coord("DL-millcore", client=client)
+    asyncio.run(coord._async_update_data())
+
+    coord._last_monitor_session_at -= const.MONITOR_KEEPALIVE_INTERVAL + 1
+    asyncio.run(coord._async_update_data())
+
+    assert len(_keepalives(client)) == 2
+
+
+def test_the_keepalive_interval_leaves_room_for_the_poll_that_carries_it():
+    """The guard must not be able to reject the very poll it rides on.
+
+    Equal to DEFAULT_SCAN_INTERVAL, `now - last < INTERVAL` is a coin flip: the
+    keepalive is stamped a few hundred ms into a poll, so the *next* scheduled
+    poll lands a hair under one interval later and is skipped.
+    """
+    assert const.MONITOR_KEEPALIVE_INTERVAL < const.DEFAULT_SCAN_INTERVAL
+
+
+def test_a_poll_one_scan_interval_later_still_writes_the_keepalive():
+    """The regression itself: successive writes were +61/+30/+31/+60 s, not +30.
+
+    The gap here is a hair UNDER one scan interval, which is what a real polling
+    loop produces - and is exactly what the old `< DEFAULT_SCAN_INTERVAL` guard
+    rejected, deferring the write a whole cycle and halving the status
+    resolution.
+    """
+    client = _PollingClient(props=_soul_poll_props())
+    coord = _coord("DL-millcore", client=client)
+    asyncio.run(coord._async_update_data())
+    assert len(_keepalives(client)) == 1
+
+    coord._last_monitor_session_at -= const.DEFAULT_SCAN_INTERVAL - 0.05
+    asyncio.run(coord._async_update_data())
+
+    assert len(_keepalives(client)) == 2, (
+        "a poll one scan interval later must carry a keepalive; "
+        "it was being skipped every other cycle"
+    )
+
+
+def test_eletta_polls_do_not_get_the_soul_keepalive():
+    """Eletta takes its session per command through app_device_connected; a
+    periodic timestamp write there would fight the official app for it."""
+    props = _monitor_props(d302_monitor_machine=ELETTA_MONITOR_BLOB)
+    props["device_connected"] = {"value": "1788209091"}
+    client = _PollingClient(props=props)
+    coord = _coord("DL-striker-cb", client=client)
+
+    asyncio.run(coord._async_update_data())
+
+    assert _keepalives(client) == []
+
+
+def test_a_failed_keepalive_never_fails_the_poll():
+    """A missed keepalive costs one stale poll. If it propagated, a single cloud
+    hiccup would blank every entity instead."""
+
+    class _RefusingClient(_PollingClient):
+        async def async_set_property_value(self, dsn, prop, value):
+            raise RuntimeError("cloud refused the datapoint write")
+
+    coord = _coord("DL-millcore", client=_RefusingClient(props=_soul_poll_props()))
+
+    props = asyncio.run(coord._async_update_data())
+
+    assert props
+    assert coord.monitor["status_name"] == "standby"
+
+
+# --- keepalive health: the failure must not be quiet ------------------------
+#
+# A keepalive that fails every time rebuilds the exact blind spot it exists to
+# close: polls green, machine Online, counters moving, Machine Status frozen.
+# The write is a plain POST that never enters the transient-retry helper, so
+# nothing else in the stack would report it either.
+
+
+class _RefusingKeepaliveClient(_PollingClient):
+    """Fails the connected-property write, answers every poll normally."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.refuse = True
+
+    async def async_set_property_value(self, dsn, prop, value):
+        if prop == "device_connected" and self.refuse:
+            raise RuntimeError("cloud refused the datapoint write")
+        return await super().async_set_property_value(dsn, prop, value)
+
+
+def test_the_first_keepalive_failure_warns_and_the_repeats_do_not(caplog):
+    """Loud once, then quiet: a warning per poll would be its own kind of noise."""
+    client = _RefusingKeepaliveClient(props=_soul_poll_props())
+    coord = _coord("DL-millcore", client=client)
+
+    with caplog.at_level(logging.WARNING, logger=coordinator.__name__):
+        asyncio.run(coord._async_update_data())
+        first = [r for r in caplog.records if "keepalive failed" in r.message]
+        assert len(first) == 1, "the first failure must be visible"
+        assert "Machine Status will freeze" in first[0].message
+
+        caplog.clear()
+        coord._last_monitor_session_at -= const.MONITOR_KEEPALIVE_INTERVAL + 1
+        asyncio.run(coord._async_update_data())
+        assert [r for r in caplog.records if "keepalive failed" in r.message] == []
+    assert coord._keepalive_failures == 2
+
+
+def test_a_failure_is_retried_on_the_next_poll_not_deferred(caplog):
+    """The rate-limit stamp must only advance on a write that landed.
+
+    Stamping it before the attempt would turn every failure into a full interval
+    of guaranteed silence, which is the opposite of what a keepalive is for.
+    """
+    client = _RefusingKeepaliveClient(props=_soul_poll_props())
+    coord = _coord("DL-millcore", client=client)
+
+    asyncio.run(coord._async_update_data())
+    assert coord._last_monitor_session_at == 0, "a failed write leaves the clock alone"
+
+    client.refuse = False
+    asyncio.run(coord._async_update_data())
+    assert len(_keepalives(client)) == 1, "the very next poll retries, no waiting"
+    assert coord._last_monitor_session_at > 0
+
+
+def test_recovery_is_announced(caplog):
+    """Coming back matters as much as breaking: the log has to close the loop."""
+    client = _RefusingKeepaliveClient(props=_soul_poll_props())
+    coord = _coord("DL-millcore", client=client)
+
+    with caplog.at_level(logging.WARNING, logger=coordinator.__name__):
+        asyncio.run(coord._async_update_data())
+        client.refuse = False
+        caplog.clear()
+        asyncio.run(coord._async_update_data())
+
+    recovered = [r for r in caplog.records if "recovered" in r.message]
+    assert len(recovered) == 1
+    assert coord._keepalive_failures == 0
+
+
+def test_arming_the_keepalive_is_announced_once(caplog):
+    """The integration starts writing to the machine every 15 s; say so.
+
+    Once, at INFO, naming the property and the cadence - so a user reading their
+    log can tell this traffic is ours and deliberate.
+    """
+    client = _PollingClient(props=_soul_poll_props())
+    coord = _coord("DL-millcore", client=client)
+
+    with caplog.at_level(logging.INFO, logger=coordinator.__name__):
+        asyncio.run(coord._async_update_data())
+        coord._last_monitor_session_at -= const.MONITOR_KEEPALIVE_INTERVAL + 1
+        asyncio.run(coord._async_update_data())
+
+    armed = [r for r in caplog.records if "Keeping the monitor session alive" in r.message]
+    assert len(armed) == 1, "announced on arming, not on every write"
+    assert "device_connected" in armed[0].message
+
+
+def test_an_unknown_soul_like_machine_is_never_written_to(caplog):
+    """The keepalive payload is confirmed on DL-millcore and nowhere else.
+
+    An unrecognised machine on the data_request channel keeps the Soul command
+    dialect, which does generalise, and loses only the periodic write - which
+    would otherwise put a bare timestamp into the property the official app uses
+    to register its own session, 2880 times a day, on hardware nobody has tested.
+    """
+    props = _soul_poll_props()
+    props["data_request"] = {"value": "AA==", "data_updated_at": "t0"}
+    client = _PollingClient(props=props)
+    coord = _coord("DL-future-xyz", client=client)
+    coord.command_property = None  # let the poll detect the channel, as it does live
+
+    asyncio.run(coord._async_update_data())
+
+    assert coord.profile.key == "soul-generic", "the channel says Soul-like"
+    assert _keepalives(client) == []
+    assert coord._keepalive_armed is False
+
+
+class _StallingSession:
+    """A session whose request never answers, the way a wedged gateway behaves."""
+
+    def request(self, *args, **kwargs):
+        raise TimeoutError("total timeout expired")
+
+
+def test_a_timeout_surfaces_as_a_cloud_error_not_a_raw_timeout():
+    """`TimeoutError` is not an `aiohttp.ClientError`, and every caller here
+    was built to expect `CloudError`.
+
+    `ServerTimeoutError` is a ClientError, which makes this easy to get wrong:
+    it covers the connect phase only, so a *total* timeout on a socket that
+    connected and then went quiet is a plain builtin. Catching only
+    `aiohttp.ClientError` would let it past the retry loop and past
+    `_fetch_app_id_live`, which degrades a CloudError cleanly and would simply
+    propagate this one.
+    """
+    client = ac.DelonghiAylaClient(_StallingSession(), "user@example.com", "secret")
+    client._access_token = "token"
+    client._expires_at = time.time() + 3600
+
+    with pytest.raises(ac.CloudError):
+        asyncio.run(client.async_get_property_resilient("DSN", "app_id"))
+
+
+def test_every_ayla_read_is_bounded_by_a_timeout():
+    """The session comes from Home Assistant and carries no total timeout.
+
+    Without an explicit one, a request the far end accepts and never answers
+    hangs as long as it likes. That was survivable while writes only happened on
+    a user action; the monitor keepalive now writes every 15 seconds.
+    """
+    session = _FakeSession([])
+    client = ac.DelonghiAylaClient(session, "user@example.com", "secret")
+    client._access_token = "token"
+    client._expires_at = time.time() + 3600
+
+    asyncio.run(client.async_get_devices())
+    assert session.timeouts, "the call must pass a timeout"
+
+    # The auth chain too, and it is the one that matters most: it runs before
+    # every read and every write, so an unbounded login stalls all of them. It
+    # was also the one call site the first pass at this missed.
+    session.timeouts.clear()
+    client._access_token = None
+    session._payload = {"sessionInfo": {"cookieValue": "x"}, "id_token": "y", "access_token": "z"}
+    try:
+        asyncio.run(client.async_authenticate())
+    except Exception:
+        pass  # the stub cannot complete the chain; what matters is what it recorded
+    assert session.timeouts, "the auth chain must pass a timeout too"
+
+    assert all(t is not None and t.total == const.CLOUD_HTTP_TIMEOUT for t in session.timeouts)
+
+
+def test_no_call_site_is_left_without_a_timeout():
+    """Belt to the braces: a new call added without one fails here.
+
+    The per-call kwarg is easy to forget - the first pass at this covered seven
+    of eight sites - so the source is checked directly rather than relying on a
+    test happening to exercise every path.
+
+    Counted rather than pinned to a number: routing the polling reads through
+    ``_request_json`` legitimately removed two direct call sites, and a test
+    that fails when a call site is *deleted* only trains people to bump the
+    constant. What must hold is that every site left carries the timeout.
+    """
+    import re
+
+    source = (PKG_DIR / "ayla_client.py").read_text(encoding="utf-8")
+    calls = re.findall(r"self\._session\.(?:get|post|request)\((.*?)\) as resp", source, re.S)
+    assert calls, "the call-site regex matched nothing - it has drifted from the source"
+    for args in calls:
+        assert "timeout=_TIMEOUT" in args, f"unbounded Ayla call: {args[:80]}"
+
+
+# --- Ayla region (issue #60) -------------------------------------------------
+
+
+class _RecordingSession(_FakeSession):
+    """Also records what the SSO sign-in posts, which _FakeSession drops."""
+
+    def __init__(self, payload) -> None:
+        super().__init__(payload)
+        self.posts: list[tuple[str, dict]] = []
+
+    def post(self, url, timeout=None, data=None, **kwargs):
+        self.posts.append((url, data))
+        return super().post(url, timeout=timeout, **kwargs)
+
+
+@pytest.mark.parametrize("region", sorted(const.AYLA_REGIONS))
+def test_every_ayla_call_goes_to_the_selected_region(region):
+    """A North American account signs in on the EU cloud and lists no machine.
+
+    That was issue #60: Gigya is global, so the login itself succeeds - the
+    region has to reach BOTH the SSO credentials and every ADS read, or the
+    account still lands on the wrong cloud half the time.
+    """
+    cfg = const.AYLA_REGIONS[region]
+    session = _RecordingSession({"access_token": "z", "expires_in": 3600})
+    client = ac.DelonghiAylaClient(session, "user@example.com", "secret", region)
+
+    asyncio.run(client._ayla_sso_sign_in("jwt"))
+    url, data = session.posts[0]
+    assert url.startswith(cfg["user_url"] + "/")
+    assert (data["app_id"], data["app_secret"]) == (cfg["app_id"], cfg["app_secret"])
+
+    session._payload = []
+    asyncio.run(client.async_get_devices())
+    asyncio.run(client.async_get_properties("DSN"))
+    assert session.calls
+    for _, called in session.calls:
+        assert called.startswith(cfg["ads_url"] + "/"), called
+    assert client.ads_url == cfg["ads_url"]
+
+
+def test_an_entry_without_a_region_stays_on_the_eu_cloud():
+    """Entries created before the region field existed must not move."""
+    client = ac.DelonghiAylaClient(_FakeSession([]), "user@example.com", "secret")
+    assert client.ads_url == const.AYLA_REGIONS[const.REGION_EU]["ads_url"]
+    assert const.DEFAULT_REGION == const.REGION_EU
+
+
+def test_regions_are_distinct_clouds():
+    """Copy-pasting one region's block into another would pass every other test."""
+    eu, us = (const.AYLA_REGIONS[r] for r in (const.REGION_EU, const.REGION_US))
+    for key in ("app_id", "app_secret", "user_url", "ads_url"):
+        assert eu[key] != us[key], key
+
+
+def test_an_unknown_region_is_refused():
+    with pytest.raises(ValueError):
+        ac.DelonghiAylaClient(_FakeSession([]), "user@example.com", "secret", "mars")
+
+
+# --- buttons: availability (logbook "Pressed" storm) ------------------------
+
+def _buttons(coord):
+    """One instance of every button class the platform registers."""
+    bev_id, key, friendly, icon = const.BEVERAGES[0]
+    return [
+        button.DelonghiStartBeverageButton(coord, bev_id, key, friendly, icon),
+        button.DelonghiWakeButton(coord),
+        button.DelonghiStandbyButton(coord),
+        button.DelonghiStopButton(coord),
+        button.DelonghiDumpRecipesButton(coord),
+    ]
+
+
+def test_the_stub_still_ties_availability_to_the_poll():
+    """Control group: without the override, a failed poll takes an entity out.
+
+    Everything below asserts that buttons do NOT follow the coordinator, which
+    would pass just as well against a stub that never made anything unavailable.
+    """
+
+    class _Plain(_StubCoordinatorEntity):
+        pass
+
+    coord = _coord("DL-millcore")
+    entity = _Plain(coord)
+    assert entity.available is True
+    coord.last_update_success = False
+    assert entity.available is False
+
+
+def test_buttons_stay_available_across_a_failed_poll():
+    """The logbook renders every button state change as "Pressed".
+
+    A single Ayla 504 took the whole platform unavailable, and the return trip
+    to `unknown` 30 s later was drawn as every button being pressed in the same
+    second - and fires any `state` trigger watching them. Nothing was sent to
+    the machine; the logbook simply has no other word for a button. Keeping the
+    entities available removes the state change that is being mislabelled.
+    """
+    coord = _coord("DL-millcore")
+    coord.last_update_success = False
+    for entity in _buttons(coord):
+        assert entity.available is True, f"{type(entity).__name__} went unavailable"
+
+
+def test_an_available_button_still_refuses_an_offline_machine():
+    """Availability is not the guard - the coordinator preflight is.
+
+    This is what makes the constant `available` safe: pressability says nothing
+    about whether the command will be sent, and an Offline machine still gets
+    the refusal (with a user-visible error) rather than a write Ayla accepts and
+    never delivers.
+    """
+    coord = _coord("DL-millcore", connection_status="Offline", client=_RecordingClient())
+    coord.last_update_success = False
+    entity = _buttons(coord)[0]
+    assert entity.available is True
+    with pytest.raises(_StubHomeAssistantError):
+        asyncio.run(entity.async_press())
+    assert coord.client.writes == []
+
+
+# --- transient cloud failures must not flap every entity --------------------
+#
+# Ayla answers 504/503 with a text/plain body often enough to matter (ten blips
+# in seven days on the reference machine, each exactly one poll long). The cost
+# is out of all proportion to the fault: CoordinatorEntity.available is just
+# coordinator.last_update_success, so one UpdateFailed takes every entity of the
+# device unavailable and the next poll brings them all back - and the logbook
+# renders both edges of a `button` as "Pressed", inventing a full sweep of
+# beverage presses on a machine nobody touched.
+
+class _FlakyClient(_PollingClient):
+    """A polling client whose next N property reads blow up."""
+
+    def __init__(self, failures: int = 0, **kw) -> None:
+        super().__init__(**kw)
+        self.failures = failures
+        self.calls = 0
+
+    async def async_get_properties(self, dsn: str) -> dict:
+        self.calls += 1
+        if self.failures > 0:
+            self.failures -= 1
+            raise RuntimeError("504, message='Attempt to decode JSON with "
+                               "unexpected mimetype: text/plain'")
+        return self.props
+
+
+def _primed(client):
+    """A coordinator that has already completed one successful poll."""
+    coord = _coord("DL-millcore", client=client)
+    coord.data = asyncio.run(coord._async_update_data())
+    assert coord.data is not None
+    return coord
+def test_a_single_transient_failure_keeps_the_last_good_data():
+    """The measured case: one 504, recovered on the next poll."""
+    client = _FlakyClient(props={"d700_tot_bev_b": {"value": 4638}})
+    coord = _primed(client)
+    good = coord.data
+
+    client.failures = 1
+    assert asyncio.run(coord._async_update_data()) is good  # same object, not a refetch
+    assert coord._consecutive_failures == 1
+
+    coord.data = asyncio.run(coord._async_update_data())
+    assert coord._consecutive_failures == 0
+
+
+def test_a_sustained_outage_is_still_reported():
+    """Tolerance must not become a mute button: the 4th failure gives up."""
+    client = _FlakyClient(props={"d700_tot_bev_b": {"value": 4638}})
+    coord = _primed(client)
+
+    client.failures = 99
+    for _ in range(const.TRANSIENT_FAILURE_TOLERANCE):
+        asyncio.run(coord._async_update_data())
+    with pytest.raises(coordinator.UpdateFailed):
+        asyncio.run(coord._async_update_data())
+
+
+def test_the_tolerance_budget_resets_after_a_success():
+    """Two blips, a good poll, then three more must not trip the limit."""
+    client = _FlakyClient(props={"d700_tot_bev_b": {"value": 4638}})
+    coord = _primed(client)
+
+    client.failures = 2
+    asyncio.run(coord._async_update_data())
+    asyncio.run(coord._async_update_data())
+    coord.data = asyncio.run(coord._async_update_data())   # recovery
+    assert coord._consecutive_failures == 0
+
+    client.failures = const.TRANSIENT_FAILURE_TOLERANCE
+    for _ in range(const.TRANSIENT_FAILURE_TOLERANCE):
+        asyncio.run(coord._async_update_data())            # no raise
+
+
+def test_the_very_first_poll_is_never_tolerated():
+    """With no previous snapshot there is nothing to serve - setup must fail."""
+    client = _FlakyClient(failures=1, props={})
+    coord = _coord("DL-millcore", client=client)
+    assert coord.data is None
+    with pytest.raises(coordinator.UpdateFailed):
+        asyncio.run(coord._async_update_data())
+
+
+def test_a_gateway_error_with_a_text_body_is_retried_not_raised():
+    """The exact shape that used to escape as an unretryable ContentTypeError.
+
+    Ayla answers 504 with a ``text/plain`` body. The old async_get_devices /
+    async_get_properties called ``resp.json()`` directly with no status check, so
+    aiohttp raised ContentTypeError and the retry loop - which existed, and was
+    correct - never saw it because those paths bypassed it entirely.
+    """
+    good = [{"device": {"dsn": "AC000W019023280", "product_name": "x",
+                        "oem_model": "DL-millcore", "model": "AY008ESP1",
+                        "sw_version": "ADA 1.5.3", "lan_ip": "10.0.0.1",
+                        "connection_status": "Online",
+                        "connected_at": "2026-08-12T04:01:46Z"}}]
+    session = _FakeSession(good, responses=[
+        _FakeResponse("504 Gateway Time-out", status=504, content_type="text/plain"),
+        _FakeResponse(good),
+    ])
+    client = ac.DelonghiAylaClient(session, "user@example.com", "secret")
+    client._access_token = "token"
+    client._expires_at = time.time() + 3600
+
+    devices = asyncio.run(client.async_get_devices())
+
+    assert [d.dsn for d in devices] == ["AC000W019023280"]
+    assert len(session.calls) == 2, "the 504 must have been retried, not surfaced"
+
+
+# --- monitor staleness ------------------------------------------------------
+#
+# The failure this catches, observed on the reference PrimaDonna Soul: the
+# machine's cloud link wedged, and for 44 hours Home Assistant reported a
+# confident `standby`. Everything looked healthy - `connection_status: Online`,
+# every entity available, every poll succeeding - because polling proves the
+# INTEGRATION is alive, never that the DATA is. Of 311 datapoints the only two
+# written in that window were the two the integration writes itself. The
+# automations keyed on Machine Status simply never fired, and nothing said why.
+#
+# Ayla timestamps every datapoint; the integration received `data_updated_at` on
+# every poll and discarded it.
+
+def _aged_monitor_props(age_seconds: float | None, blob: str = SOUL_MONITOR_BLOB):
+    props = _monitor_props(d302_monitor=blob)
+    if age_seconds is not None:
+        published = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=age_seconds)
+        props["d302_monitor"]["data_updated_at"] = (
+            published.strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
+    return props
+
+
+def _polled(props):
+    client = _PollingClient(props=props)
+    coord = _coord("DL-millcore", client=client)
+    asyncio.run(coord._async_update_data())
+    return coord
+
+
+def test_the_publish_time_of_the_monitor_datapoint_is_captured():
+    coord = _polled(_aged_monitor_props(5))
+    assert coord.monitor_updated_at is not None
+    assert coord.monitor_age < 60
+
+
+def test_a_freshly_published_monitor_is_not_stale():
+    coord = _polled(_aged_monitor_props(5))
+    assert coord.monitor_is_stale is False
+
+
+def test_a_monitor_older_than_the_limit_is_stale():
+    coord = _polled(_aged_monitor_props(const.MONITOR_MAX_AGE + 60))
+    assert coord.monitor_is_stale is True
+
+
+def test_a_44_hour_old_monitor_is_stale():
+    """The real observed case, not a synthetic edge."""
+    coord = _polled(_aged_monitor_props(44 * 3600))
+    assert coord.monitor_is_stale is True
+    assert coord.monitor_age > 44 * 3600 - 60
+
+
+def test_staleness_fails_open_when_the_cloud_sends_no_timestamp():
+    """No evidence of silence is not evidence of silence."""
+    coord = _polled(_aged_monitor_props(None))
+    assert coord.monitor_updated_at is None
+    assert coord.monitor_age is None
+    assert coord.monitor_is_stale is False
+
+
+def test_an_unparseable_timestamp_is_not_treated_as_stale():
+    props = _monitor_props(d302_monitor=SOUL_MONITOR_BLOB)
+    props["d302_monitor"]["data_updated_at"] = "not a date"
+    coord = _polled(props)
+    assert coord.monitor_is_stale is False
+
+
+def test_a_stale_datapoint_still_decodes_and_does_not_fail_the_poll():
+    """Staleness is a judgement about age, not a parse failure.
+
+    The blob is still good - the machine simply stopped sending new ones - so the
+    decode must succeed and the poll must not raise. Only the reporting changes.
+    """
+    coord = _polled(_aged_monitor_props(44 * 3600))
+    assert coord.monitor.get("status_name") == "standby"
+    assert coord.monitor_is_stale is True
+
+
+# --- user profile: sending the switch (one button per profile) ---------------
+#
+# The official app switches the machine's active profile with one a9f0 frame;
+# fixtures/soul_properties.json caught one such write:
+#   data_request  = 0d 06 a9 f0 01 d7 c0 69 e8 c5 ee   (app -> machine, slot 1)
+# What comes back is deliberately not tracked: a profile changed on the
+# machine's own panel produces no cloud traffic at all (proven on the reference
+# PrimaDonna Soul, 2026-09-09), so nothing here may claim to know which profile
+# is active. Hence buttons that only send, and no select.
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "soul_properties.json"
+
+
+def _fixture_props() -> dict:
+    return jsonlib.loads(FIXTURE.read_text(encoding="utf-8"))
+
+
+def _soul_with_catalog(client=None, connection_status: str = "Online"):
+    coord = _coord("DL-millcore", connection_status=connection_status, client=client)
+    coord.catalog = catalog.build_catalog(_fixture_props())
+    coord.response_property = "data_response"
+    return coord
+
+
+def _soul_with_names(client=None):
+    """Three named profiles, five witnessed slots - the reference machine."""
+    coord = _soul_with_catalog(client)
+    coord.catalog["names"]["profiles"] = {1: "Anna", 2: "Bertil", 3: "Guest"}
+    coord.catalog["profile_slots"] = [1, 2, 3]
+    return coord
+
+
+def test_soul_sends_the_app_frame_for_the_chosen_slot():
+    """Byte parity with the app: only the profile byte and the CRC move."""
+    client = _RecordingClient()
+    coord = _soul_with_catalog(client)
+
+    asyncio.run(coord.async_send_profile(3))
+
+    assert len(client.writes) == 1
+    dsn, prop, value = client.writes[0]
+    assert (dsn, prop) == (coord.device.dsn, "data_request")
+    assert base64.b64decode(value)[:7].hex(" ") == "0d 06 a9 f0 03 f7 82"
+    assert value in coord._sent_values  # the echo must not read as app traffic
+
+
+@pytest.mark.parametrize("slot", [1, 2, 3, 4, 5])
+def test_every_fixture_slot_has_the_pinned_crc(slot):
+    crcs = {1: "d7 c0", 2: "e7 a3", 3: "f7 82", 4: "87 65", 5: "97 44"}
+    client = _RecordingClient()
+    coord = _soul_with_catalog(client)
+    asyncio.run(coord.async_send_profile(slot))
+    assert base64.b64decode(client.writes[0][2])[5:7].hex(" ") == crcs[slot]
+
+
+def test_a_slot_the_machine_never_declared_is_refused_before_any_write():
+    client = _RecordingClient()
+    coord = _soul_with_catalog(client)
+
+    with pytest.raises(_StubHomeAssistantError) as err:
+        asyncio.run(coord.async_send_profile(9))
+
+    assert err.value.translation_key == "unknown_profile"
+    assert err.value.translation_domain == const.DOMAIN
+    assert err.value.translation_placeholders == {
+        "name": "Coffee Maker", "profile": "9", "known": "1, 2, 3, 4, 5",
+    }
+    assert client.writes == []
+
+
+def test_without_a_catalogue_the_machine_decides():
+    """No slot list means no gate - refusing would make the buttons unusable on
+    a machine whose recipe blobs were simply unreadable."""
+    client = _RecordingClient()
+    coord = _coord("DL-millcore", client=client)
+    assert coord.user_profile_slots() == []
+
+    asyncio.run(coord.async_send_profile(9))
+
+    assert base64.b64decode(client.writes[0][2])[4] == 9
+
+
+def test_a_profile_byte_the_wire_cannot_carry_is_refused_the_same_way():
+    client = _RecordingClient()
+    coord = _coord("DL-millcore", client=client)
+    with pytest.raises(_StubHomeAssistantError) as err:
+        asyncio.run(coord.async_send_profile(300))
+    assert err.value.translation_key == "unknown_profile"
+    assert client.writes == []
+
+
+def test_a_switch_to_a_slot_the_display_does_not_offer_is_refused():
+    """Slot 4 is witnessed (recipes, priority list) but unnamed, so the machine
+    does not offer it and no button exists for it either."""
+    client = _RecordingClient()
+    coord = _soul_with_names(client)
+    with pytest.raises(_StubHomeAssistantError) as err:
+        asyncio.run(coord.async_send_profile(4))
+    assert err.value.translation_placeholders["known"] == "1, 2, 3"
+    assert client.writes == []
+
+
+def test_the_unknown_profile_error_never_lists_nothing():
+    coord = _coord("DL-millcore")
+    err = coord.unknown_profile_error(300, [])
+    assert err.translation_placeholders["known"] == "none declared"
+
+
+def test_eletta_profile_frame_carries_the_machine_signature():
+    """Built like standby: the learned device signature rides in the tail."""
+    coord = _coord("DL-striker-cb")
+    coord._maybe_learn_frame(_decoded(COFFEE_FRAME))
+    value = coord._profile_command_value(2, 0x69E8C5EE)
+    raw = base64.b64decode(value)
+    assert raw[:7].hex(" ") == "0d 06 a9 f0 02 e7 a3"
+    assert raw[7:11] == (0x69E8C5EE).to_bytes(4, "big")
+    assert raw[-4:] == COFFEE_SIGNATURE
+    assert len(raw) == 15
+
+
+def test_eletta_online_switch_goes_through_the_command_channel():
+    client = _RecordingClient()
+    coord = _coord("DL-striker-cb", client=client)
+    coord._maybe_learn_frame(_decoded(COFFEE_FRAME))
+    coord.command_property = "app_data_request"
+    coord._last_connect_at = time.time()  # a fresh session: no cold connect needed
+
+    asyncio.run(coord.async_send_profile(2))
+
+    profile_writes = [w for w in client.writes if w[1] == "app_data_request"]
+    assert len(profile_writes) == 1
+    raw = base64.b64decode(profile_writes[0][2])
+    assert raw[:5].hex(" ") == "0d 06 a9 f0 02"
+    assert raw[-4:] == COFFEE_SIGNATURE
+
+
+def test_an_app_profile_frame_is_captured_but_never_learned_as_a_beverage():
+    coord = _coord("DL-striker-cb")
+    frame = cb.build_profile_encoded(3, timestamp=0x69E8C5EE, signature=COFFEE_SIGNATURE)
+    _capture(coord, frame)
+    assert coord.last_captured_command["type"] == "profile"
+    assert coord.last_captured_command["profile"] == 3
+    assert coord.last_captured_command["origin"] == "app"
+    assert coord.last_captured_command["matches_integration"] is True
+    assert coord.learned_start_frames == {}
+    assert coord.learned_stop_frames == {}
+    assert coord.learned_wake_frame is None
+
+
+# --- profile buttons ---------------------------------------------------------
+
+def _profile_buttons(coord) -> list:
+    entry = types.SimpleNamespace(entry_id="entry-1")
+    hass = types.SimpleNamespace(data={const.DOMAIN: {entry.entry_id: [coord]}})
+    added: list = []
+    asyncio.run(button.async_setup_entry(hass, entry, added.extend))
+    return [e for e in added if isinstance(e, button.DelonghiSetProfileButton)]
+
+
+def test_setup_adds_one_button_per_offered_profile():
+    coord = _soul_with_catalog()
+    buttons = _profile_buttons(coord)
+
+    assert [b._slot for b in buttons] == [1, 2, 3, 4, 5]
+    assert [b._attr_translation_placeholders for b in buttons] == [
+        {"profile": str(slot)} for slot in (1, 2, 3, 4, 5)
+    ]
+    assert [b._attr_unique_id for b in buttons] == [
+        f"{coord.device.dsn}_set_profile_{slot}" for slot in (1, 2, 3, 4, 5)
+    ]
+    assert {b._attr_translation_key for b in buttons} == {"set_profile"}
+    assert {b._attr_entity_category for b in buttons} == {"config"}
+
+
+def test_only_the_profiles_the_display_offers_get_a_button():
+    """Five slots are witnessed, three are named: the machine offers three."""
+    coord = _soul_with_names()
+    buttons = _profile_buttons(coord)
+    assert [b._slot for b in buttons] == [1, 2, 3]
+    assert [b._attr_translation_placeholders["profile"] for b in buttons] == [
+        "Anna", "Bertil", "Guest",
+    ]
+
+
+def test_a_machine_that_declares_no_profiles_gets_no_profile_buttons():
+    coord = _coord("DL-millcore")
+    assert coord.user_profile_slots() == []
+    assert _profile_buttons(coord) == []
+
+
+def test_pressing_a_profile_button_sends_that_slot():
+    client = _RecordingClient()
+    coord = _soul_with_catalog(client)
+    entity = button.DelonghiSetProfileButton(coord, 3, "Profile 3")
+
+    asyncio.run(entity.async_press())
+
+    assert len(client.writes) == 1
+    assert base64.b64decode(client.writes[0][2])[:7].hex(" ") == "0d 06 a9 f0 03 f7 82"
+
+
+def test_a_profile_button_is_pressable_across_a_failed_poll():
+    """A button claims to know nothing, so a cloud hiccup cannot make it lie -
+    the only refusal is the coordinator's own reachability preflight."""
+    coord = _soul_with_catalog(_RecordingClient())
+    coord.last_update_success = False
+    entity = button.DelonghiSetProfileButton(coord, 2, "Profile 2")
+
+    asyncio.run(entity.async_press())
+
+    assert len(coord.client.writes) == 1
+
+
+def test_pressing_a_profile_button_refuses_an_offline_machine():
+    coord = _soul_with_catalog(_RecordingClient(), connection_status="Offline")
+    entity = button.DelonghiSetProfileButton(coord, 2, "Profile 2")
+    with pytest.raises(_StubHomeAssistantError) as err:
+        asyncio.run(entity.async_press())
+    assert err.value.translation_key == "machine_offline"
+    assert coord.client.writes == []

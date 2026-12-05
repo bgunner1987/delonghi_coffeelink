@@ -19,14 +19,13 @@ from typing import Any
 import aiohttp
 
 from .const import (
-    APP_ID,
-    APP_SECRET,
     APP_ID_PROPERTY,
-    AYLA_EU_ADS_URL,
-    AYLA_EU_USER_URL,
+    AYLA_REGIONS,
     CLOUD_HTTP_RETRY_BACKOFF,
+    CLOUD_HTTP_TIMEOUT,
     CLOUD_HTTP_RETRY_COUNT,
     CLOUD_TRANSIENT_HTTP_CODES,
+    DEFAULT_REGION,
     GIGYA_API_KEY,
     GIGYA_BASE_URL,
 )
@@ -67,20 +66,32 @@ class AylaDevice:
     properties: dict[str, Any] = field(default_factory=dict)
 
 
+_TIMEOUT = aiohttp.ClientTimeout(total=CLOUD_HTTP_TIMEOUT)
+
+
 class DelonghiAylaClient:
     """Client for Gigya + Ayla flow."""
 
-    def __init__(self, session: aiohttp.ClientSession, email: str, password: str) -> None:
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        email: str,
+        password: str,
+        region: str = DEFAULT_REGION,
+    ) -> None:
+        if region not in AYLA_REGIONS:
+            raise ValueError(f"Unknown Ayla region: {region!r}")
         self._session = session
         self._email = email
         self._password = password
+        self._region = AYLA_REGIONS[region]
         self._access_token: str | None = None
         self._refresh_token: str | None = None
         self._expires_at: float = 0
 
     @property
     def ads_url(self) -> str:
-        return AYLA_EU_ADS_URL
+        return self._region["ads_url"]
 
     async def async_authenticate(self) -> None:
         """Perform full auth chain: Gigya -> JWT -> Ayla SSO."""
@@ -124,7 +135,14 @@ class DelonghiAylaClient:
         ok_status: frozenset[int] | set[int] | None = None,
         op: str = "",
     ) -> Any:
-        """HTTP request with authentication and transient retry."""
+        """HTTP request with transient retry.
+
+        Every Ayla call should come through here. It reads the body as text
+        *before* parsing, so a gateway error carrying a ``text/plain`` body
+        cannot blow up in ``resp.json()`` - which is precisely how 504s escaped
+        as an unretryable ``aiohttp.ContentTypeError`` while
+        ``async_get_properties`` / ``async_get_devices`` bypassed this helper.
+        """
         await self.async_ensure_auth()
         if ok_status is None:
             ok_status = frozenset({200, 201})
@@ -136,6 +154,7 @@ class DelonghiAylaClient:
                 async with self._session.request(
                     method,
                     url,
+                    timeout=_TIMEOUT,
                     headers=self._auth_headers(),
                     json=json_body,
                     data=data,
@@ -190,6 +209,10 @@ class DelonghiAylaClient:
                             "y" if attempt == 1 else "ies",
                         )
                     return result
+            # TimeoutError is NOT an aiohttp.ClientError (ServerTimeoutError is,
+            # but that only covers the connect phase), so without it here a total
+            # timeout would escape raw - unretried, and past every caller that
+            # was built to expect CloudError.
             except (aiohttp.ClientError, TimeoutError) as err:
                 elapsed_ms = (time.monotonic() - started) * 1000
                 error_kind = (
@@ -223,6 +246,7 @@ class DelonghiAylaClient:
         login_url = f"{GIGYA_BASE_URL}/accounts.login"
         async with self._session.post(
             login_url,
+            timeout=_TIMEOUT,
             data={
                 "apiKey": GIGYA_API_KEY,
                 "loginID": self._email,
@@ -256,7 +280,7 @@ class DelonghiAylaClient:
             hmac.new(base64.b64decode(session_secret), base_str.encode(), hashlib.sha1).digest()
         ).decode()
         params["sig"] = sig
-        async with self._session.post(url, data=params) as resp:
+        async with self._session.post(url, data=params, timeout=_TIMEOUT) as resp:
             jwt_body = json.loads(await resp.text())
         if jwt_body.get("errorCode") != 0:
             raise AuthError(f"Gigya getJWT failed: {jwt_body.get('errorMessage')}")
@@ -264,9 +288,13 @@ class DelonghiAylaClient:
 
     async def _ayla_sso_sign_in(self, jwt_token: str) -> None:
         """Exchange JWT for Ayla access_token (form-urlencoded)."""
-        url = f"{AYLA_EU_USER_URL}/api/v1/token_sign_in"
-        data = {"token": jwt_token, "app_id": APP_ID, "app_secret": APP_SECRET}
-        async with self._session.post(url, data=data) as resp:
+        url = f"{self._region['user_url']}/api/v1/token_sign_in"
+        data = {
+            "token": jwt_token,
+            "app_id": self._region["app_id"],
+            "app_secret": self._region["app_secret"],
+        }
+        async with self._session.post(url, data=data, timeout=_TIMEOUT) as resp:
             if resp.status not in (200, 201):
                 text = await resp.text()
                 raise AuthError(f"Ayla SSO failed (HTTP {resp.status}): {text[:300]}")
@@ -279,7 +307,7 @@ class DelonghiAylaClient:
 
     async def async_get_devices(self) -> list[AylaDevice]:
         """List all Ayla devices tied to this account."""
-        url = f"{AYLA_EU_ADS_URL}/apiv1/devices.json"
+        url = f"{self.ads_url}/apiv1/devices.json"
         data = await self._request_json(
             "GET",
             url,
@@ -314,7 +342,7 @@ class DelonghiAylaClient:
 
     async def async_get_properties(self, dsn: str) -> dict[str, Any]:
         """Fetch all properties of a device, keyed by property name."""
-        url = f"{AYLA_EU_ADS_URL}/apiv1/dsns/{dsn}/properties.json"
+        url = f"{self.ads_url}/apiv1/dsns/{dsn}/properties.json"
         data = await self._request_json(
             "GET",
             url,
@@ -348,9 +376,12 @@ class DelonghiAylaClient:
     ) -> dict[str, Any]:
         """Write a value to a device property (e.g. data_request)."""
         await self.async_ensure_auth()
-        url = f"{AYLA_EU_ADS_URL}/apiv1/dsns/{dsn}/properties/{property_name}/datapoints.json"
+        url = f"{self.ads_url}/apiv1/dsns/{dsn}/properties/{property_name}/datapoints.json"
         async with self._session.post(
-            url, headers=self._auth_headers(), json={"datapoint": {"value": value}}
+            url,
+            headers=self._auth_headers(),
+            json={"datapoint": {"value": value}},
+            timeout=_TIMEOUT,
         ) as resp:
             if resp.status not in (200, 201):
                 text = await resp.text()
@@ -362,8 +393,8 @@ class DelonghiAylaClient:
     async def async_get_property(self, dsn: str, property_name: str) -> dict[str, Any]:
         """Fetch a single device property (fallback when coordinator.data is empty)."""
         await self.async_ensure_auth()
-        url = f"{AYLA_EU_ADS_URL}/apiv1/dsns/{dsn}/properties/{property_name}.json"
-        async with self._session.get(url, headers=self._auth_headers()) as resp:
+        url = f"{self.ads_url}/apiv1/dsns/{dsn}/properties/{property_name}.json"
+        async with self._session.get(url, headers=self._auth_headers(), timeout=_TIMEOUT) as resp:
             if resp.status != 200:
                 text = await resp.text()
                 raise CloudError(
@@ -379,7 +410,7 @@ class DelonghiAylaClient:
         self, dsn: str, property_name: str
     ) -> dict[str, Any]:
         """Eletta-only: GET with retry (confirm loop live app_id polling)."""
-        url = f"{AYLA_EU_ADS_URL}/apiv1/dsns/{dsn}/properties/{property_name}.json"
+        url = f"{self.ads_url}/apiv1/dsns/{dsn}/properties/{property_name}.json"
         data = await self._request_json(
             "GET",
             url,
@@ -419,7 +450,7 @@ class DelonghiAylaClient:
             len(payload),
         )
         url = (
-            f"{AYLA_EU_ADS_URL}/apiv1/dsns/{dsn}/properties/"
+            f"{self.ads_url}/apiv1/dsns/{dsn}/properties/"
             f"{connected_property}/datapoints.json"
         )
         result = await self._request_json(

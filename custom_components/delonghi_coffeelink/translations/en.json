@@ -6,14 +6,18 @@
         "description": "Enter your Coffee Link account credentials. These are the same you use in the Coffee Link mobile app.",
         "data": {
           "email": "Email",
-          "password": "Password"
+          "password": "Password",
+          "region": "Region"
+        },
+        "data_description": {
+          "region": "Where your Coffee Link account was created. Pick North America for an account opened in the US or Canada."
         }
       }
     },
     "error": {
       "invalid_auth": "Invalid email or password.",
       "cannot_connect": "Failed to connect to DeLonghi cloud.",
-      "no_devices": "No DeLonghi devices found on this account.",
+      "no_devices": "No De'Longhi machine found on this account in the selected region. If the Coffee Link app shows your machine, try the other region.",
       "unknown": "Unexpected error."
     },
     "abort": {
@@ -23,16 +27,16 @@
   "entity": {
     "sensor": {
       "total_beverages": {
-        "name": "Total Beverages"
+        "name": "Total Black Beverages"
       },
       "total_espresso": {
         "name": "Total Espresso"
       },
       "total_milk_drinks": {
-        "name": "Total Milk Drinks"
+        "name": "Total Coffee + Milk Beverages"
       },
       "total_water": {
-        "name": "Total Water"
+        "name": "Total Milk-Only Beverages"
       },
       "total_espresso_alt": {
         "name": "Total Espresso Alt"
@@ -162,6 +166,21 @@
       },
       "last_captured_command": {
         "name": "Last Captured Command"
+      },
+      "total_other_beverages": {
+        "name": "Total Other Beverages"
+      },
+      "total_cortado": {
+        "name": "Total Cortado"
+      },
+      "total_long_black": {
+        "name": "Total Long Black"
+      },
+      "total_mug_to_go": {
+        "name": "Total Mug to Go"
+      },
+      "monitor_published": {
+        "name": "Status Last Published"
       }
     },
     "switch": {
@@ -244,6 +263,9 @@
       },
       "dump_recipes": {
         "name": "Dump Recipe Datapoints"
+      },
+      "set_profile": {
+        "name": "Profile {profile}"
       }
     },
     "binary_sensor": {
@@ -294,6 +316,12 @@
     }
   },
   "selector": {
+    "region": {
+      "options": {
+        "eu": "Europe",
+        "us": "North America (US, Canada)"
+      }
+    },
     "beverage": {
       "options": {
         "espresso": "Espresso",
@@ -329,6 +357,24 @@
     },
     "cloud_session_backoff": {
       "message": "The last cloud session attempt for {name} failed, so the command was not sent. Try again in {seconds} s."
+    },
+    "no_machine_configured": {
+      "message": "No De'Longhi machine is set up, so there is nothing to send this command to."
+    },
+    "target_required": {
+      "message": "This account has several machines ({machines}), so the command has to say which one. Pick a device as the target of the action - otherwise it would be sent to all of them."
+    },
+    "target_not_a_machine": {
+      "message": "{device} is not a De'Longhi coffee machine handled by this integration. Machines available: {machines}."
+    },
+    "machine_unavailable": {
+      "message": "{device} is a De'Longhi machine, but its account is not loaded right now, so the command cannot be sent. Machines available: {machines}."
+    },
+    "target_matched_no_machine": {
+      "message": "The target of this action contains no De'Longhi coffee machine. Machines available: {machines}."
+    },
+    "unknown_profile": {
+      "message": "{name} has no user profile {profile}. Profiles this machine exposes: {known}."
     }
   }
 }

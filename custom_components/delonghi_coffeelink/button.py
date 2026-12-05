@@ -11,7 +11,14 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import ACTION_START, ACTION_STOP, BEVERAGES, DOMAIN, MANUFACTURER
+from .const import (
+    ACTION_START,
+    ACTION_STOP,
+    BEVERAGES,
+    DOMAIN,
+    MANUFACTURER,
+    PROJECT_URL,
+)
 from .coordinator import DelonghiCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -31,11 +38,36 @@ async def async_setup_entry(
             entities.append(DelonghiStartBeverageButton(coord, bev_id, key, friendly, icon))
         entities.append(DelonghiStopButton(coord))
         entities.append(DelonghiDumpRecipesButton(coord))
+        # One button per profile the machine's display offers; a machine that
+        # offers none simply gets none.
+        for slot, label in coord.user_profile_labels().items():
+            entities.append(DelonghiSetProfileButton(coord, slot, label))
     async_add_entities(entities)
 
 
 class _Base(CoordinatorEntity[DelonghiCoordinator], ButtonEntity):
     _attr_has_entity_name = True
+
+    @property
+    def available(self) -> bool:
+        """Buttons stay available across a failed poll - on purpose.
+
+        A button has no state of its own to lose: its state is the timestamp of
+        the last press, and `unknown` until one happens. Letting the coordinator
+        take it unavailable therefore buys no information, and costs a real bug.
+        The logbook labels *every* state change of a `button` entity "Pressed"
+        (frontend `src/data/logbook.ts`, STATE_ACTION_MESSAGES), so the trip
+        through `unavailable` and back after any cloud hiccup was rendered as
+        every button on the machine being pressed in the same second, and fired
+        every `state` trigger watching them. Observed on a single Ayla 504.
+
+        Refusing a command to a machine that cannot receive it is the
+        coordinator preflight's job (`_ensure_machine_reachable`), which raises
+        with an error the user actually sees. That check reads the machine's
+        connection status, not our poll health, so nothing is lost by keeping
+        the buttons pressable here.
+        """
+        return True
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -46,7 +78,7 @@ class _Base(CoordinatorEntity[DelonghiCoordinator], ButtonEntity):
             manufacturer=MANUFACTURER,
             model=d.oem_model or d.model,
             sw_version=d.sw_version,
-            configuration_url=f"http://{d.lan_ip}" if d.lan_ip else None,
+            configuration_url=PROJECT_URL,
         )
 
 
@@ -139,3 +171,26 @@ class DelonghiDumpRecipesButton(_Base):
 
     async def async_press(self) -> None:
         self.coordinator.log_recipe_datapoints()
+
+
+class DelonghiSetProfileButton(_Base):
+    """Switch the machine to one user profile (a9 f0), one button per profile.
+
+    A button and deliberately not a select: a profile changed on the machine's
+    own panel produces no cloud traffic at all, so nothing here may claim to
+    know which profile is active - a select would show a value that can be
+    silently wrong for hours. A button claims nothing and is always pressable.
+    """
+
+    def __init__(self, coord: DelonghiCoordinator, slot: int, label: str) -> None:
+        super().__init__(coord)
+        self._slot = slot
+        self._attr_unique_id = f"{coord.device.dsn}_set_profile_{slot}"
+        self._attr_translation_key = "set_profile"
+        self._attr_translation_placeholders = {"profile": label}
+        self._attr_icon = "mdi:account"
+        self._attr_entity_category = EntityCategory.CONFIG
+
+    async def async_press(self) -> None:
+        _LOGGER.info("Switching to user profile %d (%s)", self._slot, self.name)
+        await self.coordinator.async_send_profile(self._slot)

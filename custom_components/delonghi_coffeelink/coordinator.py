@@ -6,7 +6,7 @@ import logging
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -18,6 +18,8 @@ from .ayla_client import AylaDevice, CloudError, DelonghiAylaClient, normalize_s
 from .command_builder import (
     app_id_from_signature,
     builder_structural_b64,
+    build_profile_encoded,
+    build_profile_with_session_tail_encoded,
     build_session_refresh_encoded,
     build_standby_encoded,
     build_standby_with_session_tail_encoded,
@@ -34,6 +36,14 @@ from .command_builder import (
     summarize_decoded,
     validate_replayed_wake_frame,
 )
+from .catalog import (
+    build_catalog,
+    catalog_beverage_ids,
+    catalog_fingerprint,
+    catalog_profile_labels,
+    catalog_profile_slots,
+    catalog_summary,
+)
 from .const import (
     ACTION_STOP,
     APP_ID_PROPERTY,
@@ -49,11 +59,14 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     INTEGRATION_CLOUD_APP_ID,
+    MONITOR_KEEPALIVE_INTERVAL,
+    MONITOR_MAX_AGE,
     MONITOR_PROPERTY_CANDIDATES,
     REACHABILITY_MAX_AGE,
     RECIPE_STORE_SAVE_DELAY,
     RECIPE_STORE_VERSION,
     RESPONSE_PROPERTY_CANDIDATES,
+    TRANSIENT_FAILURE_TOLERANCE,
     normalize_connection_status,
 )
 from .model_profiles import profile_for
@@ -101,6 +114,14 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._device_app_id: int | None = None
         self._integration_app_id = self._default_app_id
         self._last_connect_at: float = 0
+        # Last `device_connected` keepalive; 0 = due immediately on first poll.
+        self._last_monitor_session_at: float = 0
+        # Keepalive health, so a persistent failure is visible from the first
+        # occurrence instead of surfacing as a frozen status days later.
+        self._keepalive_failures = 0
+        self._keepalive_armed = False
+        # Consecutive failed polls currently being ridden out; reset on success.
+        self._consecutive_failures = 0
         self._session_confirmed = False
         self._session_connect_lock = asyncio.Lock()
         self._session_cold_task: asyncio.Task[None] | None = None
@@ -147,6 +168,16 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Status sensor; which datapoint it comes from is resolved per model
         # (see MONITOR_PROPERTY_CANDIDATES). Empty dict until a blob parses.
         self.monitor: dict[str, Any] = {}
+        # When the machine last PUBLISHED that monitor blob, per Ayla's own
+        # `data_updated_at`. Not when we last read it: a successful poll of a
+        # fossilised datapoint is the failure this exists to catch.
+        self.monitor_updated_at: datetime | None = None
+        # The machine's own beverage catalogue, parsed from the recipe datapoints
+        # already present in every poll (see catalog.py). Read-only for now: it
+        # widens the learn gate and feeds the diagnostic dump, and creates no
+        # entities. ``None`` until the first poll produces readable blobs.
+        self.catalog: dict[str, Any] | None = None
+        self._catalog_fingerprint: tuple | None = None
         self._store: Store = Store(
             hass, RECIPE_STORE_VERSION, f"{DOMAIN}_recipes_{device.dsn}"
         )
@@ -168,6 +199,47 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await super().async_shutdown()
 
     async def _async_update_data(self) -> dict[str, Any]:
+        """Poll the cloud, riding out a short run of transient failures.
+
+        Ayla's endpoints intermittently answer 504/503. The HTTP layer retries
+        those (see ayla_client._request_json); this catches a blip that outlives
+        the retries. Rather than let one bad poll mark the whole device
+        unavailable, keep serving the last good snapshot for up to
+        TRANSIENT_FAILURE_TOLERANCE consecutive failures.
+
+        Why this matters more than it looks: `CoordinatorEntity.available` is
+        just `coordinator.last_update_success`, so one UpdateFailed flips every
+        entity this coordinator owns, and the recovery write is indistinguishable
+        from a real event on entity types whose state IS an event. The logbook
+        duly reports every beverage button as "Pressed", twice, on a machine
+        nobody touched.
+
+        Deliberately NOT silent: each tolerated failure logs a warning, so a real
+        outage is visible from the first poll rather than only after ~2 min. The
+        first refresh is never tolerated - with no previous data there is nothing
+        to serve, and setup must fail honestly with ConfigEntryNotReady.
+        """
+        try:
+            props = await self._fetch_once()
+        except UpdateFailed as err:
+            self._consecutive_failures += 1
+            if (
+                self._consecutive_failures <= TRANSIENT_FAILURE_TOLERANCE
+                and self.data is not None
+            ):
+                _LOGGER.warning(
+                    "Delonghi poll failed (%d/%d tolerated), serving last known "
+                    "data to keep entities available: %s",
+                    self._consecutive_failures,
+                    TRANSIENT_FAILURE_TOLERANCE,
+                    err,
+                )
+                return self.data
+            raise
+        self._consecutive_failures = 0
+        return props
+
+    async def _fetch_once(self) -> dict[str, Any]:
         """Fetch all properties + refresh device meta."""
         try:
             props = await self.client.async_get_properties(self.device.dsn)
@@ -184,10 +256,16 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.response_property = self._detect_property(
                     props, RESPONSE_PROPERTY_CANDIDATES, "response", required=False
                 )
-            if self.profile.uses_cloud_session and self.connected_property is None:
+            needs_connected = (
+                self.profile.uses_cloud_session or self.profile.keeps_monitor_session
+            )
+            if needs_connected and self.connected_property is None:
                 self.connected_property = self._detect_property(
                     props, CONNECTED_PROPERTY_CANDIDATES, "connected", required=False
                 )
+            # Before sniffing: the learn gate consults the catalogue, so a frame
+            # captured on this very poll must be able to see the ids it declares.
+            self._update_catalog(props)
             self._sniff_app_traffic(props)
             self._update_monitor(props)
             self._update_session_from_props(props)
@@ -198,11 +276,90 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.device = d
                     self._device_seen_at = time.time()
                     break
+            # Ask the machine to publish a fresh monitor blob for the NEXT poll.
+            # Done last, and deliberately not before the read above: the machine
+            # takes several seconds to answer, so the value it produces is the
+            # one this poll's successor will pick up.
+            await self._refresh_monitor_session()
             return props
         except CloudError as err:
             raise UpdateFailed(f"Ayla cloud error: {err}") from err
         except Exception as err:
             raise UpdateFailed(f"Error fetching Delonghi data: {err}") from err
+
+    async def _refresh_monitor_session(self) -> None:
+        """Keep the machine publishing its monitor datapoint (issue #14).
+
+        The PrimaDonna Soul publishes ``d302_monitor`` - its live status - only
+        when an app session is written to ``device_connected``; it does not push
+        status changes on its own. Verified on ECAM610.55 / ``DL-millcore`` /
+        ADA 1.5.3: a write is answered with a fresh monitor blob in ~4-7 s, and
+        with no write the datapoint had not moved in **five days** while the
+        machine was in daily use.
+
+        The failure this prevents is a silent one. Counters (``d7xx_*``) and
+        settings (``d2xx_*``) *are* pushed by the machine unprompted, so every
+        poll succeeds, ``connection_status`` stays ``Online`` and the integration
+        looks healthy - while Machine Status reports a value that may be days
+        old. Automations keyed on it simply never fire.
+
+        Never fatal: a failed keepalive costs one stale poll, so it must not take
+        the whole update down with it. Never quiet either. A keepalive that
+        fails every time rebuilds the exact blind spot this method exists to
+        close - polls green, machine Online, counters moving, status frozen - so
+        the first failure and the recovery are warnings and only the repeats are
+        debug. The write is a plain POST that never enters the transient-retry
+        helper, so nothing else in the stack would report it.
+        """
+        if not self.profile.keeps_monitor_session or not self.connected_property:
+            return
+        value = self.profile.monitor_session_value()
+        if value is None:
+            return
+        now = time.time()
+        if now - self._last_monitor_session_at < MONITOR_KEEPALIVE_INTERVAL:
+            return
+        if not self._keepalive_armed:
+            self._keepalive_armed = True
+            _LOGGER.info(
+                "Keeping the monitor session alive for dsn=%s: writing '%s' every "
+                "%ds so the machine keeps publishing its status (issue #14)",
+                self.device.dsn,
+                self.connected_property,
+                MONITOR_KEEPALIVE_INTERVAL,
+            )
+        try:
+            await self.client.async_set_property_value(
+                self.device.dsn, self.connected_property, value
+            )
+        except Exception as err:  # noqa: BLE001 - a missed keepalive must not fail the poll
+            # The rate-limit clock is deliberately NOT advanced here: a failure
+            # is retried on the next poll rather than deferred a full interval,
+            # which would turn every hiccup into guaranteed silence.
+            self._keepalive_failures += 1
+            if self._keepalive_failures == 1:
+                _LOGGER.warning(
+                    "Monitor session keepalive failed for dsn=%s: %s. Machine "
+                    "Status will freeze on its last value until this recovers.",
+                    self.device.dsn,
+                    err,
+                )
+            else:
+                _LOGGER.debug(
+                    "Monitor session keepalive still failing for dsn=%s (%d in a row)",
+                    self.device.dsn,
+                    self._keepalive_failures,
+                    exc_info=True,
+                )
+            return
+        self._last_monitor_session_at = now
+        if self._keepalive_failures:
+            _LOGGER.warning(
+                "Monitor session keepalive recovered for dsn=%s after %d failure(s)",
+                self.device.dsn,
+                self._keepalive_failures,
+            )
+            self._keepalive_failures = 0
 
     @staticmethod
     def _monitor_value(props: dict[str, Any], prop_name: str | None) -> str | None:
@@ -225,6 +382,62 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if value is not None:
                 decoded.append((candidate, parse_monitor_b64(value)))
         return decoded
+
+    def _update_catalog(self, props: dict[str, Any]) -> None:
+        """Rebuild the machine's beverage catalogue when its recipe blobs change.
+
+        Pure parse of properties already in hand - no extra request, no protocol
+        traffic. Recipes only change when someone edits one on the machine or in
+        the app, so a key over the catalogue datapoints (and only those, see
+        ``catalog_fingerprint``) keeps the ~4 ms parse off every poll where
+        nothing moved. The key is the values themselves, not their hash: a hash
+        collision would freeze the catalogue silently, which is the one failure
+        mode not worth trading for a few bytes.
+
+        Like the monitor decode, this is diagnostic-grade: it must never be able
+        to break a poll, so any unexpected failure keeps the previous catalogue.
+        """
+        try:
+            fingerprint = catalog_fingerprint(props)
+            if fingerprint == self._catalog_fingerprint and self.catalog is not None:
+                return
+            catalog = build_catalog(props)
+            if catalog["source"] == "empty":
+                # Nothing readable this time: keep whatever we had. A blank poll
+                # must never look like a machine that lost its recipes.
+                if self.catalog is None:
+                    _LOGGER.debug(
+                        "No machine beverage catalogue yet for dsn=%s "
+                        "(no readable recipe blobs in %d properties)",
+                        self.device.dsn,
+                        len(props),
+                    )
+                return
+            self._catalog_fingerprint = fingerprint
+            first = self.catalog is None
+            self.catalog = catalog
+            _LOGGER.log(
+                logging.INFO if first else logging.DEBUG,
+                "Machine beverage catalogue for dsn=%s: %s",
+                self.device.dsn,
+                catalog_summary(catalog),
+            )
+        except Exception:  # noqa: BLE001 - diagnostic must never break the poll
+            _LOGGER.debug("Beverage catalogue parse failed; keeping previous", exc_info=True)
+
+    def user_profile_slots(self) -> list[int]:
+        """The user-profile slots the machine declared, sorted; empty when unknown."""
+        return catalog_profile_slots(self.catalog)
+
+    def user_profile_labels(self) -> dict[int, str]:
+        """A unique display label per offered slot (see ``catalog_profile_labels``).
+
+        Offered, not merely declared: the reference Soul declares five slots and
+        offers three on its display. One button is created per entry here, and
+        the same set gates what a switch may request, so no button exists for a
+        profile the machine's own display does not list.
+        """
+        return catalog_profile_labels(self.catalog)
 
     def _update_monitor(self, props: dict[str, Any]) -> None:
         """Decode the machine monitor blob (diagnostic; must never break the poll).
@@ -262,9 +475,38 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
                 self.monitor_property = name
             self.monitor = monitor
+            self.monitor_updated_at = self._published_at(props.get(name))
         except Exception:  # noqa: BLE001 - diagnostic must not break polling
             _LOGGER.debug("Monitor parse failed (non-fatal)", exc_info=True)
             self.monitor = {}
+
+    @staticmethod
+    def _published_at(prop: Any) -> datetime | None:
+        """Ayla's `data_updated_at` for one property, as an aware datetime."""
+        raw = prop.get("data_updated_at") if isinstance(prop, dict) else None
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        try:
+            return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+
+    @property
+    def monitor_age(self) -> float | None:
+        """Seconds since the machine last published its monitor blob."""
+        if self.monitor_updated_at is None:
+            return None
+        return (datetime.now(timezone.utc) - self.monitor_updated_at).total_seconds()
+
+    @property
+    def monitor_is_stale(self) -> bool:
+        """True when the monitor datapoint is too old to be reported as current.
+
+        Fails OPEN: with no timestamp from the cloud there is no evidence of
+        silence, and inventing staleness would be its own kind of lie.
+        """
+        age = self.monitor_age
+        return age is not None and age > MONITOR_MAX_AGE
 
     def _detect_property(
         self,
@@ -685,6 +927,10 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Build standby frame for ECAM models (session tail). Soul uses main inline path."""
         return build_standby_with_session_tail_encoded(self._integration_app_id)
 
+    def _profile_command_value(self, profile_id: int, ts: int) -> str:
+        """Build profile-switch frame for ECAM models (session tail), like standby."""
+        return build_profile_with_session_tail_encoded(profile_id, self._integration_app_id, ts)
+
     def _session_is_fresh(self, app_id: int | None) -> bool:
         now = time.time()
         if self._last_connect_at + CONNECT_SETTLE_DELAY > now:
@@ -1003,9 +1249,10 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         lines = recipe_dump_lines(self.data)
         _LOGGER.warning(
             "=== DeLonghi recipe datapoint dump (dsn=%s, %d entries) BEGIN ===\n"
-            "%s\n=== recipe datapoint dump END ===",
+            "catalogue: %s\n%s\n=== recipe datapoint dump END ===",
             self.device.dsn,
             len(lines),
+            catalog_summary(self.catalog),
             "\n".join(lines),
         )
 
@@ -1055,12 +1302,16 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._refresh_device_app_id()
             return
 
-        bev_id = learnable_beverage_id(decoded)
+        # The machine's own declared ids widen the gate past the hardcoded list,
+        # so a saved recipe ("Perso 1", ids 0xe6-0xeb) or a bean-system drink
+        # brewed from the official app is captured instead of discarded.
+        bev_id = learnable_beverage_id(decoded, catalog_beverage_ids(self.catalog))
         if bev_id is None:
             if ftype == "beverage":
                 _LOGGER.debug(
                     "Not learning captured beverage frame (id=%s, crc_valid=%s): "
-                    "unknown beverage or invalid checksum",
+                    "beverage unknown to both the integration and the machine "
+                    "catalogue, or invalid checksum",
                     decoded.get("beverage_id"),
                     decoded.get("crc_valid"),
                 )
@@ -1210,6 +1461,86 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         await self._with_cloud_session(_do, "standby")
 
+    def unknown_profile_error(self, requested: object, slots: list[int]) -> HomeAssistantError:
+        """The error for a profile the machine does not offer, for any caller."""
+        return HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="unknown_profile",
+            translation_placeholders={
+                "name": self.device.name or self.device.dsn,
+                "profile": str(requested),
+                "known": ", ".join(map(str, slots)) or "none declared",
+            },
+        )
+
+    async def async_send_profile(self, profile_id: int) -> None:
+        """Switch the machine's active user profile (a9 f0, one profile byte).
+
+        Same frame the official app writes (``0d 06 a9 f0 <p> <crc> <ts>``, see
+        ``build_profile_command``). Validated byte for byte against the app on
+        the reference Soul; on learn-and-replay models the frame is built like
+        standby, with the learned device signature appended, and is best effort
+        until confirmed there.
+
+        The slot is checked against what the machine offers first: a slot its
+        display does not list is refused before anything reaches the cloud.
+        With no catalogue at all (nothing per profile was published) the
+        machine is left to decide.
+
+        Send only: the machine's answer is not tracked. Whatever it leaves on
+        the response channel is visible on the Last Captured Command sensor's
+        ``last_machine_response_hex`` attribute, and that is deliberately as
+        far as it goes - a profile changed on the machine's own panel produces
+        no cloud traffic at all (proven on the reference PrimaDonna Soul,
+        2026-09-09: a panel switch left the monitor bytes and both command
+        channels unchanged while the machine was online and publishing), so any
+        state kept here would be a guess that can stay wrong for hours. Hence
+        buttons, which claim to know nothing, and no select.
+        """
+        slots = sorted(self.user_profile_labels())
+        if slots and profile_id not in slots:
+            raise self.unknown_profile_error(profile_id, slots)
+        self._ensure_machine_reachable()
+        ts = int(time.time())
+
+        if not self.profile.uses_cloud_session:
+
+            async def _do() -> None:
+                try:
+                    value = self.profile.profile_value(
+                        profile_id, self._learned_device_signature(), ts
+                    )
+                    if value is None:
+                        value = build_profile_encoded(profile_id, timestamp=ts)
+                        _LOGGER.warning(
+                            "No learned frame for this %s yet, so the profile command is "
+                            "sent without the device signature and the machine may ignore "
+                            "it. Trigger any command once from the official Coffee Link "
+                            "app (e.g. power-on) so Home Assistant can learn the signature.",
+                            self.profile.label,
+                        )
+                except ValueError as err:
+                    raise self.unknown_profile_error(profile_id, slots) from err
+                self._record_sent(value)
+                prop = self.command_property or COMMAND_PROPERTY_CANDIDATES[0]
+                _LOGGER.info(
+                    "Sending PROFILE cmd via %s: profile=%d value=%s", prop, profile_id, value
+                )
+                await self.client.async_set_property_value(self.device.dsn, prop, value)
+                await self.async_request_refresh()
+
+            await self._with_cloud_session(_do)
+            return
+
+        async def _do() -> None:
+            try:
+                value = self._profile_command_value(profile_id, ts)
+            except ValueError as err:
+                raise self.unknown_profile_error(profile_id, slots) from err
+            await self._send_property_command(value, "PROFILE cmd")
+
+        await self._with_cloud_session(_do)
+
     async def async_send_raw(self, value: str) -> None:
         """Send a raw base64 command on the resolved command channel (advanced).
 
@@ -1237,16 +1568,21 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._with_cloud_session(_do, f"raw:{value}")
 
 
-async def async_send_to_all(
+async def async_send_to_each(
     coordinators: list[DelonghiCoordinator],
     send: Callable[[DelonghiCoordinator], Awaitable[None]],
 ) -> None:
-    """Run one command on every machine, then report the first failure.
+    """Run one command on each machine given, then report the first failure.
 
-    A service call addresses every machine of the config entry, so one machine
-    failing - unreachable, a cloud 5xx, an expired token - must not swallow the
-    others: every coordinator is attempted, and the first exception is re-raised
-    afterwards so the caller still learns something did not go through.
+    "each", not "all": the caller passes the machines a service call actually
+    resolved to. It was named `to_all` when a call went to every machine on the
+    account, which was the bug - a reader skimming the handlers would reasonably
+    have concluded the fan-out was still there.
+
+    One machine failing - unreachable, a cloud 5xx, an expired token - must not
+    swallow the others: every coordinator is attempted, and the first exception
+    is re-raised afterwards so the caller still learns something did not go
+    through.
     """
     errors: list[Exception] = []
     for coord in coordinators:

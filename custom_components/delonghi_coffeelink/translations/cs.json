@@ -6,14 +6,18 @@
         "description": "Zadejte přihlašovací údaje k účtu Coffee Link. Použijte stejné údaje jako v mobilní aplikaci Coffee Link.",
         "data": {
           "email": "E-mail",
-          "password": "Heslo"
+          "password": "Heslo",
+          "region": "Region"
+        },
+        "data_description": {
+          "region": "Kde byl váš účet Coffee Link vytvořen. Pro účet z USA nebo Kanady zvolte Severní Ameriku."
         }
       }
     },
     "error": {
       "invalid_auth": "Neplatný e-mail nebo heslo.",
       "cannot_connect": "Nepodařilo se připojit ke cloudu De'Longhi.",
-      "no_devices": "U tohoto účtu nebyl nalezen žádný kávovar De'Longhi.",
+      "no_devices": "Ve zvoleném regionu nebyl na tomto účtu nalezen žádný kávovar De'Longhi. Pokud aplikace Coffee Link váš kávovar zobrazuje, zkuste druhý region.",
       "unknown": "Došlo k neočekávané chybě."
     },
     "abort": {
@@ -22,10 +26,11 @@
   },
   "entity": {
     "sensor": {
-      "total_beverages": { "name": "Počet nápojů" },
+      "total_beverages": { "name": "Počet černých nápojů" },
+      "total_other_beverages": { "name": "Počet ostatních nápojů" },
       "total_espresso": { "name": "Počet espress" },
-      "total_milk_drinks": { "name": "Počet mléčných nápojů" },
-      "total_water": { "name": "Počet výdejů vody" },
+      "total_milk_drinks": { "name": "Počet kávových nápojů s mlékem" },
+      "total_water": { "name": "Počet čistě mléčných nápojů" },
       "total_espresso_alt": { "name": "Alternativní počet espress" },
       "total_coffee": { "name": "Počet káv" },
       "total_long_coffee": { "name": "Počet nápojů Long Coffee" },
@@ -42,6 +47,9 @@
       "total_hot_water": { "name": "Počet výdejů horké vody" },
       "total_tea": { "name": "Počet čajů" },
       "total_coffee_pot": { "name": "Počet konvic kávy" },
+      "total_cortado": { "name": "Počet nápojů Cortado" },
+      "total_long_black": { "name": "Počet nápojů Long Black" },
+      "total_mug_to_go": { "name": "Počet nápojů Mug to Go" },
       "total_brew_over_ice": { "name": "Počet nápojů Brew Over Ice" },
       "total_mug_hot": { "name": "Počet horkých nápojů do hrnku" },
       "total_mug_cold": { "name": "Počet studených nápojů do hrnku" },
@@ -66,6 +74,7 @@
           "unknown": "Neznámý stav"
         }
       },
+      "monitor_published": { "name": "Stav naposledy odeslán" },
       "machine_status": {
         "name": "Stav kávovaru",
         "state": {
@@ -116,7 +125,8 @@
       "wake": { "name": "Zapnout" },
       "standby": { "name": "Vypnout" },
       "stop": { "name": "Zastavit přípravu" },
-      "dump_recipes": { "name": "Vypsat data receptů" }
+      "dump_recipes": { "name": "Vypsat data receptů" },
+      "set_profile": { "name": "Profil {profile}" }
     },
     "binary_sensor": {
       "water_tank_empty": { "name": "Prázdná nádržka na vodu" },
@@ -158,6 +168,7 @@
     }
   },
   "selector": {
+    "region": { "options": { "eu": "Evropa", "us": "Severní Amerika (USA, Kanada)" } },
     "beverage": {
       "options": {
         "espresso": "Espresso",
@@ -193,6 +204,24 @@
     },
     "cloud_session_backoff": {
       "message": "Poslední pokus o cloudovou relaci s {name} selhal, proto příkaz nebyl odeslán. Zkuste to znovu za {seconds} s."
+    },
+    "no_machine_configured": {
+      "message": "Není nastaven žádný kávovar De'Longhi, kterému by se tento příkaz dal poslat."
+    },
+    "target_required": {
+      "message": "K tomuto účtu patří více kávovarů ({machines}), takže příkaz musí určit, kterému. Vyberte zařízení jako cíl akce - jinak by šel na všechny."
+    },
+    "target_not_a_machine": {
+      "message": "{device} není kávovar De'Longhi spravovaný touto integrací. Dostupné kávovary: {machines}."
+    },
+    "machine_unavailable": {
+      "message": "{device} je kávovar De'Longhi, ale jeho účet právě není načten, takže příkaz nelze odeslat. Dostupné kávovary: {machines}."
+    },
+    "target_matched_no_machine": {
+      "message": "Cíl této akce neobsahuje žádný kávovar De'Longhi. Dostupné kávovary: {machines}."
+    },
+    "unknown_profile": {
+      "message": "{name} nemá uživatelský profil {profile}. Profily, které tento kávovar nabízí: {known}."
     }
   }
 }

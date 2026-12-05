@@ -27,12 +27,25 @@ Any DeLonghi coffee machine exposed by the Coffee Link mobile app through Ayla N
   keeps showing what you asked for while the command is on its way and for up
   to 7 minutes after it was sent (the Eletta can take that long to report),
   then shows the machine's own status again
-- Counters sensors (total beverages, per-drink counters, descale status)
+- **Profile** buttons - one per user profile the machine offers, named as the
+  household named them; pressing one switches the machine to that profile. They
+  are buttons rather than a dropdown because the machine never reports which
+  profile is active: a change made on its own panel produces no cloud traffic at
+  all, so anything claiming to show the current profile would be guessing.
+- Counter sensors: lifetime totals split the way the machine actually splits
+  them (black / coffee+milk / milk-only / other), per-drink counters, water and
+  filter volumes in litres, descale status
 - **Machine Status** (standby, ready, rinsing, dispensing...) and **Connection
   Status** sensors, plus **Last Connected** - when the machine established its
   current cloud connection
 - Generic Stop button
 - Services for raw binary command injection (advanced use)
+- Reads the machine's **own recipe catalogue** from the properties it already
+  publishes - every parameter of every drink on every profile, the editable
+  min/default/max ranges the machine itself declares, the saved-recipe slots and
+  the bean-system drink, plus each profile's ordered short list. Currently used
+  to keep the diagnostics and the learn-and-replay path honest; it creates no
+  entities yet.
 
 ### When the machine is unreachable
 
@@ -66,6 +79,13 @@ The official app has no power-off control, so this frame is always synthesized
 models it needs the per-device signature, which is taken from any frame already
 learned (e.g. the wake frame) - so once the Wake teach step above is done, the
 **Standby** button works too.
+
+**Profile**
+The **Profile** buttons synthesize their frame the same way standby does (family
+`a9 f0`, the same 4-byte session tail appended), so they need the same one-time
+Wake teach step. Profile switching is **untested on the Eletta** over the cloud -
+the frame is verified against a capture of the official app on the Soul only.
+If you have an Eletta, open an issue with the result.
 
 > If you change a drink's settings in the app (e.g. quantity), start it once more from the app so Home Assistant re-learns the new bytes.
 
@@ -106,7 +126,7 @@ Or manually :
 
 [![Add Integration](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=delonghi_coffeelink)
 
-6. Enter your Coffee Link email and password (same as the mobile app)
+6. Enter your Coffee Link email and password (same as the mobile app), and pick the **region** your account was created in: *Europe* (default) or *North America* (US, Canada). A wrong region signs in fine but reports "No De'Longhi machine found" - try the other one.
 
 ### Manual
 
@@ -116,21 +136,43 @@ Or manually :
 
 ## Services
 
+All three services take a **target**. With a single machine set up you can leave
+it out and the machine is used. With several, the target is required: a call
+without one is refused with an error naming your machines, rather than sent to
+all of them.
+
 ```yaml
 # Start a beverage
-service: delonghi_coffeelink.start_beverage
+action: delonghi_coffeelink.start_beverage
+target:
+  device_id: 1a2b3c...        # or entity_id / area_id
 data:
-  beverage: hot_water  # espresso, cappuccino, latte_macchiato, etc.
+  beverage: hot_water          # espresso, cappuccino, latte_macchiato, etc.
 
 # Stop a beverage
-service: delonghi_coffeelink.stop_beverage
+action: delonghi_coffeelink.stop_beverage
+target:
+  device_id: 1a2b3c...
 data:
   beverage: hot_water
 
 # Send a raw binary command (advanced)
-service: delonghi_coffeelink.send_raw_command
+action: delonghi_coffeelink.send_raw_command
+target:
+  device_id: 1a2b3c...
 data:
   value_base64: DQ2D8BABDwD6GwEGgSRp6Myg
+```
+
+Naming several devices in one call is still allowed, and sends to each of them -
+the difference is that it now has to be asked for.
+
+```yaml
+action: delonghi_coffeelink.start_beverage
+target:
+  device_id: [1a2b3c..., 4d5e6f...]
+data:
+  beverage: espresso
 ```
 
 ## Technical details
@@ -140,7 +182,7 @@ This integration implements the Coffee Link authentication and command protocol:
 1. Authenticate to Gigya (SAP Customer Data Cloud) identity service
 2. Request a signed JWT (HMAC-SHA1 over the Gigya session)
 3. Exchange the JWT for an Ayla Networks SSO token
-4. Poll Ayla Networks IoT cloud for 312 device properties
+4. Poll Ayla Networks IoT cloud for the device properties (312 on the reference machine)
 5. Send binary commands via the `data_request` property (base64-encoded)
 
 Beverage command format - **PrimaDonna Soul** (fixed 18 bytes):
@@ -198,7 +240,7 @@ If you'd like **first-class support** for your model (so it's recognised by name
 For each drink you care about, **start it from the official app** with Home Assistant running, then copy the **Attributes** of the `...Last Captured Command` sensor (Developer Tools → States). Do the same for **power-on**. Each block shows `style`, `beverage_id`, the full `recipe`/`hex`, `crc_valid`, and the device signature - exactly what's needed.
 
 **3. The recipes the machine stores** (for the optional "zero-touch" path)
-Press the **Dump Recipe Datapoints** diagnostic button and paste the logged block (it's read-only - it sends nothing to the machine).
+Press the **Dump Recipe Datapoints** diagnostic button and paste the logged block (it's read-only - it sends nothing to the machine). It selects datapoints by *blob family*, so it also catches your saved-recipe and bean-system recipes, and it deliberately leaves out the machine's serial number, its settings PIN and any name you typed in - the block is safe to paste into a public issue.
 
 **4. Does it work after teaching?**
 Tell us whether the Home Assistant buttons brew/power the machine after you've triggered them once from the app (yes/no per drink, and whether the machine was already on or in standby).

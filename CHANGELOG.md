@@ -2,7 +2,38 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.3.22] - 2026-12-04
+## [0.3.26.1] - 2026-12-05
+
+This fork's first release on top of the original repository
+(actabi/delonghi_coffeelink): its 0.3.26 plus the changes listed under
+"Unreleased in the original" below. Version 0.3.26.1 means "the original's
+0.3.26 plus this fork's additions"; the fork's own earlier releases had reused
+the numbers 0.3.20 to 0.3.22 for different changes and are now listed as
+`-fork` below.
+
+### Brought in from the original
+- A service call no longer goes to every machine on the account; with several
+  machines it has to name one.
+- Ayla calls are bounded by a 30 s timeout, and a single failed poll keeps the
+  last good data instead of flipping every entity (and the beverage buttons'
+  logbook) to unavailable.
+- PrimaDonna Soul: the monitor session is kept alive, so Machine Status no
+  longer freezes.
+- Region selector for North American accounts, the machine's own beverage
+  catalogue, a button per user profile, black / coffee+milk / milk-only
+  counters, Swedish translations, the `services.yaml` fix for current hassfest.
+
+### Kept from this fork
+- **Power switch** (0.3.22-fork).
+- Cloud-session connects: commands issued while a connect runs are sent in
+  order instead of dropped, and a failed connect raises an error instead of
+  looking like a sent command (0.3.21-fork, 0.3.22-fork).
+- `devices.json` and `properties.json` must answer with a list; anything else
+  fails the poll instead of reading as "no machines" (0.3.20-fork). Both now
+  use the selected Ayla region.
+- Swedish translations for the power switch and the two cloud-session errors.
+
+## [0.3.22-fork] - 2026-12-04
 
 ### Added
 - **Power switch** (`switch.<machine>_power`, "Ein/Aus" in German). Turning it
@@ -37,7 +68,7 @@ All notable changes to this project will be documented in this file.
   that was released early is re-registered instead of failing the command.
 - Mixed CRLF/LF line endings in five files normalised to LF.
 
-## [0.3.21] - 2026-09-10
+## [0.3.21-fork] - 2026-09-10
 
 ### Fixed
 - Concurrent commands on cloud-session machines now share the existing
@@ -54,7 +85,7 @@ All notable changes to this project will be documented in this file.
 - Integration unload now cancels and awaits an in-flight connect task, avoiding
   orphaned tasks and unobserved cancellation exceptions.
 
-## [0.3.20] - 2026-08-28
+## [0.3.20-fork] - 2026-08-28
 
 ### Fixed
 - Normal `devices.json` and `properties.json` polling now uses the existing
@@ -68,6 +99,500 @@ All notable changes to this project will be documented in this file.
 - Internal transient failures and retry progress are logged at debug level, so
   one cloud outage produces one final coordinator failure instead of a warning
   for every attempt.
+## [Unreleased in the original, included in 0.3.26.1]
+
+### Added
+- **A button per user profile switches the machine's active profile** - the same
+  switch the official Coffee Link app offers. One button per profile the machine
+  offers, carrying the household's own name for it (`button.<machine>_profile_anna`),
+  in the config category.
+
+  The frame pair, verified byte for byte against a capture of the official app
+  (`tests/fixtures/soul_properties.json`): the request is
+  `0d 06 a9 f0 <profile> <crc16> <unix ts>` on the command property
+  (`data_request` on the Soul), and the machine answers
+  `d0 07 a9 f0 <profile> <status> <crc16> <ts>` on the response property
+  (`data_response`), `status 00` meaning accepted. In the fixture the request
+  reads exactly `0d 06 a9 f0 01 d7 c0 69 e8 c5 ee` and the reply
+  `d0 07 a9 f0 01 00 3b 3c 69 e8 c5 f0`. The machine's answer to a press shows
+  up on the Last Captured Command sensor, as `last_machine_response_hex`.
+
+  **Buttons rather than a `select`, because the machine will not say which
+  profile is active.** A change made on its own panel produces no cloud traffic
+  whatsoever. Measured on the reference Soul on 2026-09-09, with the machine
+  online and publishing: across a panel switch the monitor blob kept advancing
+  its timestamp (08:37:39, 08:38:11, 08:41:40) while its contents stayed
+  byte-identical at `00 00 00 00 00 07 00 00 00 00 00 00 00`, and both command
+  channels stayed frozen at 08:30:55 and 08:30:56. The three contents bytes
+  nothing decodes are not the profile, and no other datapoint moves either. A
+  `select` exists to show the current option, so it would have shown a value
+  that can be silently wrong for hours - and worse, Home Assistant's dropdown
+  does not re-send the option it already displays, so the one profile you could
+  not set from it would be the one it wrongly believed was already active. A
+  button claims nothing and is always pressable.
+
+  Which profiles get a button: the ones the machine gave a name cell. The name
+  blobs (`a4 f0`, and `aa f0` for custom slots) turn out to be 21-byte cells per
+  slot - 20 bytes of NUL-padded UTF-16BE text plus one metadata byte, an icon id
+  on profiles - read off an untruncated reference Soul on 2026-09-08; the old
+  parser stopped at the first NUL and named slot 1 only. That machine shows
+  three profiles yet publishes recipes and priority lists for five, and its name
+  blob for slots 4-5 is a bare NUL, so those two are firmware capacity rather
+  than choices. A slot with a blank cell still gets a button, labelled with the
+  machine's own default `Profile N`. Only a machine whose name blobs cannot be
+  read at all, such as the truncated reference dump, falls back to a button for
+  every witnessed slot. Pressing a button for a slot the machine does not offer
+  raises `unknown_profile`, naming the ones it does.
+
+  On the Eletta Explore the frame carries the same 4-byte session tail standby
+  carries, but profile switching is **untested** on the Eletta over the cloud.
+  The `a9f0` family stays excluded from the Dump Recipe Datapoints diagnostic.
+
+### Changed
+- **Removed an unused duplicate `PLATFORMS` list from `const.py`.** Two lists
+  with the same name, one of them read by nothing, is exactly how a new platform
+  ends up registered in the wrong one. Only the list `__init__.py` loads remains.
+
+### Fixed
+- **The region choice in the setup form was English in every language.** Its
+  two options are now translated like the rest of the form.
+
+## [0.3.26] - 2026-10-28
+
+### Added
+- **North American accounts (#60).** The integration only ever talked to the
+  European Ayla cloud. Coffee Link sign-in is global, so a US or Canadian
+  account logged in without complaint and then listed no machine at all:
+  "No DeLonghi devices found on this account". The setup form now has a
+  **Region** field - *Europe* (default) or *North America* - which selects both
+  the Ayla endpoints (`user-field` / `ads-field.aylanetworks.com`) and the
+  app credentials that cloud expects; the two regions use different pairs.
+
+  Existing installations carry no region and stay on Europe, with no migration
+  and nothing to re-enter. The "no machine found" error now suggests trying the
+  other region, since that is what it means nine times out of ten.
+
+### Fixed
+- **CI validation was red since 0.3.24.** Current Home Assistant rejects a
+  `device` filter on a service `target:` ("use a device selector instead").
+  The three services now filter on the integration's entities, which the
+  target picker still resolves to the machine they belong to; the handlers
+  already mapped an entity back to its device, so calls behave the same. The same fix
+  had been sent as #52 by rasmusbe on 2026-09-09 and sat unreviewed - thanks.
+
+## [0.3.25] - 2026-09-09
+
+### Fixed
+- **The device page's "Visit" link went to a 404.** It pointed at the machine's
+  own IP. The Ayla Wi-Fi module does listen on port 80 - so the link looked
+  plausible, and DNS and ping both agree - but it serves nothing: every path
+  answers `404 Not Found`, verified on the reference machine. There is no device
+  web UI behind that address on any model.
+
+  The link goes to the project instead, which is where a user clicking it from a
+  machine that is misbehaving actually needs to end up. `lan_ip` is still
+  collected and still reported; it is simply no longer offered as somewhere to
+  click. A test keeps the three platforms - which each build their own
+  `DeviceInfo` - from drifting apart or pointing it back at the machine.
+
+## [0.3.24] - 2026-09-09
+
+### Fixed
+- **A service call no longer goes to every machine on the account (#16).** Asking
+  for one espresso on a two-machine account brewed one on *each* machine, and the
+  code carried the admission as a comment rather than a fix. Two defects behind
+  it: the three service handlers fanned every call out over the whole list, and
+  they closed over a single config entry's coordinators while registering under
+  global names - so with two entries the second registration replaced the first,
+  and the first entry's machines could not be commanded at all.
+
+  The three services now take a device target, resolved at call time across every
+  config entry. The target is **optional on purpose**: with one machine set up it
+  is used, so no existing automation breaks. With several and no target given, the
+  call is refused with an error naming the machines, rather than sent to all of
+  them - the one outcome that cannot be undone once the cups are full. Explicit
+  fan-out is still available by naming several devices in one call.
+
+  `send_raw_command` is targeted the same way and stays reachable; it remains the
+  field-instrumentation escape hatch the reachability preflight never refuses.
+
+  Areas and entities work as targets too, not only devices. Declaring `target:`
+  in `services.yaml` makes Home Assistant offer all of them in the picker and
+  pass the whole target block into the call data - so accepting only `device_id`
+  would have rejected `area_id` with a raw `extra keys not allowed` before any
+  handler ran, on a target the integration's own UI had just offered.
+
+  **Breaking, and only for accounts with more than one machine:** an automation
+  calling one of these services with no target now raises instead of brewing.
+  That was the bug - it used to brew everywhere - but it is a behaviour change,
+  and the fix is to add a target to those automations. Single-machine setups,
+  which is nearly all of them, are untouched.
+
+### Changed
+- **`async_send_to_all` is now `async_send_to_each`.** It is handed the machines
+  a call resolved to, not every machine there is; the old name described the
+  behaviour that was just removed, and a reader skimming the handlers would have
+  concluded the fan-out was still there.
+- **The services are removed when the last account is deleted, not when the last
+  entry unloads.** A reload unloads too, and the entry is still listed at that
+  moment, so unload cannot tell a reload from a deletion. Removing there meant a
+  reload whose setup then failed - `ConfigEntryNotReady` on a cloud 5xx or an
+  auth flap, both routine here - left the services missing for the whole retry
+  backoff, with automations failing on "Service not found".
+
+## [0.3.23] - 2026-09-09
+
+### Fixed
+
+- **A dropped connection no longer reads as every button being pressed.** One
+  Ayla 504 took the whole platform unavailable; 30 s later the next poll
+  succeeded and the buttons returned to `unknown`. The logbook drew that as
+  every button on the machine being pressed in the same second, because it
+  labels *every* state change of a `button` entity "Pressed" - there is no
+  other word for the domain (frontend `src/data/logbook.ts`,
+  `STATE_ACTION_MESSAGES`). Nothing was sent to the machine, but a `state`
+  trigger watching a button did fire, so an automation keyed on one could act
+  on a cloud hiccup.
+
+  Buttons no longer follow the coordinator's availability. A button has no state
+  of its own to lose - its state is the timestamp of the last press - so taking
+  it unavailable bought nothing and cost the false entry. Whether a command can
+  actually reach the machine was never this flag's job: the coordinator
+  preflight still refuses to write to a machine the cloud reports Offline, and
+  raises an error the user sees. Connection health remains on the Connection and
+  Machine Status sensors, which is where it is readable.
+
+- **One Ayla `504` no longer marks every entity unavailable - and no longer
+  invents a full sweep of beverage presses.** `async_get_properties` and
+  `async_get_devices` did a bare `session.get()` + `await resp.json()` with no
+  status check, so a gateway error carrying a `text/plain` body surfaced as an
+  unretryable `aiohttp.ContentTypeError`. The retry helper already existed and
+  already handled `{429, 502, 503, 504}` correctly - reading the body as text
+  *before* parsing - but its docstring said "Eletta session paths only" and the
+  two hot polling paths bypassed it. They now go through it.
+
+  This matters far more than a single failed poll suggests.
+  `CoordinatorEntity.available` is just `coordinator.last_update_success`, so
+  one `UpdateFailed` takes **every** entity of the device to `unavailable` and
+  the next poll writes them all back. Home Assistant's logbook renders **both**
+  edges of a `button` as "Pressed", because a button's state *is* its last-press
+  timestamp - so a single hiccup fabricates a complete list of beverages
+  "brewed", on a machine whose lifetime counters never moved. The numeric
+  counters flap too, but the logbook drops sensors carrying a unit, which is
+  exactly why the artifact looks button-specific and therefore believable.
+
+  Observed on an ECAM610.55: ten such blips in seven days, every one lasting
+  exactly one poll interval.
+
+### Added
+- `TRANSIENT_FAILURE_TOLERANCE` (3): behind the HTTP retry, the coordinator now
+  keeps serving the last good snapshot for up to three consecutive failed polls
+  before letting entities go unavailable. Never silent - each tolerated poll
+  logs a warning, so a genuine outage is visible from the first failure rather
+  than only after two minutes. The first refresh is never tolerated: with no
+  previous data there is nothing to serve, and setup must still fail with
+  `ConfigEntryNotReady`.
+
+  `async_set_property_value` is **deliberately left un-retried**. It is the
+  command channel; a blind POST retry there could brew two coffees. It already
+  checks `resp.status` before parsing, so it raises a clean `CloudError`.
+
+- **Machine Status no longer reports a value the machine stopped publishing.**
+  Polling proves the *integration* is alive, never that the *data* is. Because
+  the machine only publishes its monitor blob when prompted (#14), a machine
+  whose cloud link has wedged keeps `connection_status: Online`, keeps every
+  entity available, keeps every poll succeeding - and keeps Machine Status
+  reporting whatever it last said, for days.
+
+  Observed on the reference PrimaDonna Soul: the module answered ICMP, the
+  router saw it on the network, Ayla reported it connected - and of its **311
+  datapoints the only two written in 44 hours were the two the integration
+  writes itself**. Machine Status read a confident `standby` throughout. The
+  automations keyed on it never fired, and nothing anywhere said why.
+
+  Ayla timestamps every datapoint with `data_updated_at`. The integration
+  received it on every poll and discarded it. It is now kept, and past
+  `MONITOR_MAX_AGE` (6 polling intervals) Machine Status reports `unknown`
+  instead of asserting a fossil. Staleness **fails open**: with no timestamp
+  from the cloud there is no evidence of silence, and inventing it would be its
+  own kind of lie.
+
+### Added
+- **`Status Last Published`** (diagnostic, timestamp): when the machine last
+  published its status, as opposed to when the integration last read it. This is
+  the one value that separates "the machine is resting" from "the machine has
+  gone quiet" - Machine Status looks identical either way. Worth an alert.
+
+## [0.3.22] - 2026-09-09
+
+### Fixed
+- **Every Ayla call is now bounded by a 30 s timeout, and a timeout is now
+  retried like any other transient failure.** The session comes from Home
+  Assistant, which inherits aiohttp's 300 s default - not unbounded, but far too
+  long here: a poll makes three calls, so a stalled cloud could hold the
+  integration for a quarter of an hour with nothing surfaced, while the monitor
+  keepalive queued behind it every 15 s. 30 s brings the worst case to about 90 s.
+
+  The half that mattered more than the number: `TimeoutError` is **not** an
+  `aiohttp.ClientError` (`ServerTimeoutError` is, but only covers the connect
+  phase), so a total timeout would have escaped the retry loop entirely and
+  reached callers built to expect `CloudError`. It is caught where the retry
+  logic already lives, so a timeout now retries and degrades like a 504.
+
+  Nothing observed in the field prompted this - hardening a path whose traffic
+  profile changed by two orders of magnitude in 0.3.21.
+
+- **The `a8f0` priority lists were parsed one byte short, and the correction
+  that renamed them rested on that mistake.** Two rounds on the same three
+  frames, so both are worth recording.
+
+  0.3.20 called these lists the machine's menu and concluded that three of the
+  buttons shipped for the reference machine were fiction. The machine's owner
+  disproved it by looking at the machine: Doppio+ is on its screen and has a
+  lifetime counter well into the hundreds, yet the parser placed it in no list.
+  Hence the rename to `in_priority_list` / `priority_lists` /
+  `priority_position`, and the rule that membership proves nothing either way.
+
+  That rule stands. Its stated evidence does not. The payload is
+  `<profile> <bevid...>` with **no header byte**, and the parser read the ids
+  from `payload[2:]`, eating each list's first entry. Decoding the raw frames:
+  every list is 19 entries, not 18, and all ten (five profiles, two dumps)
+  carry one identical set of ids. The reported "contents move between dumps"
+  was the off-by-one; what actually differs is the order, by two adjacent
+  transpositions on three profiles - a most-recently-used ordering. The
+  bean-system drink was reported as absent from every list while the machine
+  puts it **first on all five**.
+
+  Membership still is not an existence test, and now for a reason that survives
+  checking: `0x19`, `0x1a` and `0x1b` each have a factory descriptor, a recipe
+  on every profile and a lifetime counter, and appear in no list at all.
+
+  No entity or datapoint changes - nothing consumes these fields yet, which is
+  the only reason two wrong readings cost documentation rather than hidden
+  buttons. The tests that pinned the artefact have been replaced by ones that
+  fail if the first entry is ever dropped again, including the one-entry list
+  that the old `_MIN_PAYLOAD` of 2 would have parsed as empty.
+
+## [0.3.21] - 2026-09-05
+
+### Fixed
+- **PrimaDonna Soul: Machine Status no longer freezes (#14).** The Soul publishes
+  `d302_monitor` only while an app session is written to `device_connected`, and
+  the integration wrote that once, during `async_setup_entry`. Once the session
+  lapsed the machine stopped publishing and the sensor held its last value - five
+  days, on the reporting machine, while it was in daily use. Nothing looked wrong:
+  the coordinator polled every 30 s with `success: True`, `connection_status`
+  stayed `Online`, and counters kept updating, because the machine *does* push
+  those unprompted. The coordinator now rewrites the session on a timer for
+  profiles that need it (`keeps_monitor_session`), which makes the machine
+  republish its status. A failed keepalive is logged and swallowed - it costs one
+  stale poll and must not fail the update.
+
+  The keepalive interval is the sensor's **resolution**, not just a timeout guard:
+  the Soul was measured never to publish a status change on its own. It is set to
+  **half** the poll interval, and must stay strictly below it - equal to the poll
+  period, the `now - last < INTERVAL` guard rejects the very poll it rides on
+  (the stamp lands a few hundred ms in, so the next poll arrives a hair under one
+  interval later). That skipped roughly every other cycle: successive writes were
+  measured at +61 / +30 / +31 / +60 s, silently halving the resolution.
+
+  Note for other models: the Soul's `device_connected` takes a **plain unix
+  timestamp**, unlike ECAM's `app_device_connected`, which takes
+  `base64(timestamp + signed_app_id)`. The payload is per profile for that reason.
+
+  Two things were added on review before this shipped:
+
+  - **A failing keepalive is now loud.** It used to swallow every error into
+    DEBUG *and* advance its own rate-limit clock before the attempt, which
+    together reproduced the very bug it fixes - green polls, frozen status,
+    nothing to say why - plus a full interval of guaranteed silence after each
+    failure. The first failure and the recovery are warnings, the repeats are
+    debug, the clock advances only on a write that landed, and one INFO on
+    arming names the property and the cadence so the traffic is identifiable.
+  - **Unrecognised machines do not get the keepalive.** The payload is a bare
+    unix timestamp, confirmed on `DL-millcore` and nowhere else - the Eletta
+    family takes a different shape entirely - so writing it every 15 s into the
+    property the official app uses for its own session is not a guess worth
+    making on hardware nobody has tested. A new `GenericSoulProfile` takes the
+    unknown-model fallback: same command dialect, which does generalise, without
+    the keepalive, which does not.
+
+- **Correction to a claim shipped in 0.3.20: the `a8f0` lists are not the
+  machine's menu.** The release notes said the reference machine "actually
+  offers" 18 drinks and that three of the buttons shipped for it were therefore
+  fiction. That reading was wrong, and the machine's owner is what disproved it:
+  he can see Doppio+ on the machine's own screen, and its lifetime counter reads
+  **823 brews** - yet it appears in none of the five lists in one dump and in
+  only two of them in another.
+
+  What the lists actually are: a per-profile ordered *short list* of fixed size.
+  Every profile holds exactly 18 entries in every dump, and the contents move -
+  between two dumps of the same machine, profiles 1, 4 and 5 dropped Doppio+ and
+  picked up the bean-system drink, while 2 and 3 kept Doppio+ and never had the
+  bean system. Fixed size with moving contents is a carousel, not a capability
+  list.
+
+  So `on_menu` is now `in_priority_list`, `menu` is `priority_lists`,
+  `menu_position` is `priority_position`, and the docstrings say plainly that
+  membership proves nothing in either direction. No entity or datapoint changes:
+  nothing consumed these fields yet, which is the only reason the wrong reading
+  cost documentation rather than hidden buttons. A test pins the drift between
+  the two dumps so the convenient interpretation cannot come back.
+
+  > Superseded by 0.3.22: the "contents move between dumps" evidence in this
+  > entry was a parser off-by-one. The conclusion - membership proves nothing -
+  > still holds, for a different reason. This text is kept as what 0.3.21
+  > actually shipped.
+### Changed
+- **`_slot_is_defined` no longer checks the `0xff` intensity marker.** A slot
+  that dispenses nothing has not been programmed, and that was already the whole
+  test: every unprogrammed slot on the reference machine reads zero for coffee,
+  milk and water, so the marker decided nothing. Removing it also removes a
+  claim about what `0xff` means that no machine has had to confirm - and were a
+  slot ever to carry a real volume alongside it, "it pours something, so it is
+  programmed" is the answer we would want anyway. Found by mutating the guard
+  and watching the suite stay green.
+
+### Added
+- **A second test fixture: the same reference machine, read whole**
+  (`tests/fixtures/soul_recipes_full.json`), straight off the running
+  integration on v0.3.20. The truncation
+  was never the machine's doing - it came from the dump script, and it was
+  hiding exactly the data worth having: 20 of the 28 factory descriptors carry
+  their min/default/max ranges past that cut. Readable parameter schemas go from
+  **8 to 27**.
+
+  The parser met these bytes for the first time here, having been written
+  against the truncated dump, and read all 137 blobs with **137/137 checksums
+  valid, nothing truncated, nothing left over by the TLV grammar**.
+
+  What that unlocks: **nothing about this machine is unknown any more**. Whether
+  a drink has been customised stops being a shrug - espresso reads 48 ml on
+  three of five profiles against a factory default of 40, so `off_default` now
+  says so instead of `None`, while doppio sits exactly on its factory 120 ml.
+  Both directions are pinned. Because the dump now selects by blob family, the
+  fixture also reaches what the old `_rec_` name filter never did: the six
+  saved-recipe slots (read as unprogrammed from the machine's own values, not
+  guessed) and the bean-system drink `0xc8`, which no hardcoded beverage list
+  has ever carried and which turns out to declare coffee 30/40/60 ml.
+
+  The truncated fixture is kept alongside it, and not out of sentiment: 31 of
+  its blobs are cut, which is a real shape the parser has to survive.
+
+  Neither needs anonymisation, and tests enforce that rather than trusting it.
+  The dump renders recipe families only - no serial, no settings PIN, no monitor
+  blob - and redacts the user-entered text of the three name families, which is
+  why those blobs are absent rather than scrubbed.
+
+## [0.3.20] - 2026-09-04
+
+The machine has been publishing its own beverage catalogue all along, in the
+properties this integration already polls every 30 seconds. Nothing here creates
+or removes an entity yet - it reads what is there, proves it intact, and stops
+the integration throwing away data it needs.
+
+The counters it exposes were also telling two lies, now corrected.
+
+### Added
+
+- **The machine's own beverage catalogue is now parsed** (`catalog.py`). Every
+  recipe datapoint is a self-describing blob, `d0 <len> <family> [<profile>]
+  <bevid> <TLV...> <crc16>`, carrying the same CRC16 AUG-CCITT the command
+  builder already uses - so it can be *proved* intact before anything is derived
+  from it. Measured on the reference PrimaDonna Soul (312 properties): 194 blobs,
+  163 complete, **163/163 checksums valid**, and one TLV rule (tags `0x01`,
+  `0x09`, `0x0f` are 16-bit, everything else 8-bit) consumes **140/140** recipe
+  payloads with zero leftover bytes.
+
+  What the machine turns out to publish: each profile's ordered short list of 18
+  entries (**see the Unreleased correction above - this is a selection, not the
+  set of drinks the machine can make**); the current quantity of every parameter
+  of every drink on every profile; the **editable min/default/max ranges** from
+  the factory descriptors (hot water 20/250/420 ml, hot milk 50/360/1080); the
+  six saved-recipe slots and the bean-system drink, none of which the hardcoded
+  beverage list has ever had; and the user-entered names.
+
+  It is read-only for now and costs no new request - roughly 4 ms of parsing,
+  behind a fingerprint so it only re-runs when a recipe actually changes.
+
+- **`total_other_beverages` (`d702_tot_bev_other`)**, which was not exposed at
+  all. Without it the four buckets can never be reconciled against the machine's
+  own lifetime total.
+- **Counters for beverage ids 24, 25 and 26** - `total_cortado`,
+  `total_long_black`, `total_mug_to_go` (`d727_id24_cortado`,
+  `d728_id25_long_black`, `d729_id26_travel_mug`). These three drinks had buttons
+  in `BEVERAGES` and counters on the machine, but no sensor; every other id from
+  1 to 27 had one.
+
+### Fixed
+
+- **A drink you saved on the machine could never be learned.** `learnable_
+  beverage_id` accepted only the 21 hardcoded ids, so pressing "Perso 1" (ids
+  `0xe6`-`0xeb`) or a bean-system drink (`0xc8`) in the official app had its
+  captured frame **discarded in silence** - and on a learn-and-replay model that
+  frame is the only way the integration could ever reproduce that drink. The gate
+  now also accepts the ids the machine itself declares. The checksum rule is
+  unchanged: a corrupt frame is still never learned.
+- **The recipe dump missed exactly the recipes worth dumping.** It selected
+  properties by the substring `_rec_`, which on the reference machine caught 137
+  datapoints and skipped all 30 saved-recipe blobs, all 5 bean-system recipes and
+  `d022_beansystem_1`. It now selects by blob family, so the diagnostic surfaces
+  all 194 - and it no longer depends on property names, which differ per model
+  (`d039_1_rec_espresso` on the Soul, `d059_rec_1_espresso` on the Eletta, with
+  the numbers shifted by 20 for the same drink).
+
+- **`Total Beverages` was not the total, and `Total Water` had nothing to do
+  with water.** The `d700_tot_bev_b` / `d701_tot_bev_bw` / `d703_tot_bev_w`
+  suffixes are **b**lack / **b**lack+**w**hite / **w**hite, not
+  "beverages" / "milk drinks" / "water". Verified by arithmetic against a live
+  PrimaDonna Soul rather than by reading the names:
+
+  | datapoint | was labelled | actually | proof on the reference machine |
+  |---|---|---|---|
+  | `d700_tot_bev_b` | Total Beverages | black drinks only | espresso 4 + coffee 4633 + doppio 1 = **4638 exact** |
+  | `d703_tot_bev_w` | Total Water | milk-only drinks | hot_milk **24 = 24 exact** |
+  | `d701_tot_bev_bw` | Total Milk Drinks | coffee + milk | 248 |
+
+  So `Total Beverages` under-reported that machine's lifetime by ~6 %: the real
+  figure is `4638 + 248 + 24 + 7 = 4917`.
+
+  `entity_id`s are deliberately **unchanged** - `sensor.…_total_water` keeps its
+  slug while displaying "Total Milk-Only Beverages". Renaming would break every
+  existing history, statistic and automation for no functional gain.
+
+### Changed
+
+- Documented, and pinned with a test, that `COUNTER_SENSORS` matches datapoints
+  by **exact full name**. d-numbers are not stable across models: the six
+  `mug`/`iced`/`cold brew` entries name numbers that on a PrimaDonna Soul carry
+  `d731_pregr_coff_cnt`, `d732_taste_b_bw`, `d735_b_water_qty`,
+  `d736_bw_coff_water_qty`, `d737_bw_milk_time_qty` and
+  `d738_espressi_water_qty`. Exact matching is the only reason none of them is
+  published under a confident, wrong label.
+
+### Security
+
+- **The recipe dump no longer publishes the machine's serial number.** The
+  machine wraps its serial (`d270`), its settings PIN (`d280`), the monitor blob
+  and the command-response channel in the *same* `0xd0` envelope as its recipes,
+  so selecting on that prefix alone would have put a serial in every bug report -
+  and the README asks users to paste this block into public GitHub issues. Only
+  the six catalogue families are rendered now, and the user-entered text of the
+  three name families (profile names are first names) is replaced by a byte
+  count. The old `_rec_` filter never reached any of them.
+
+### Notes
+
+- Nothing derived here is asserted beyond what the bytes support. A blob that
+  fails any gate is *unreadable*, never *absent*; a TLV walk with a leftover byte
+  is refused whole rather than half-parsed; `off_default` is `None` - not `False`
+  - wherever the factory descriptor is truncated, and cross-profile disagreement
+  is reported separately as the weaker signal it is.
+- `tests/fixtures/soul_properties.json` is a real 312-property dump, anonymised:
+  the serial, the Wi-Fi MAC (three plain integers - a scan that only reads the
+  base64 strings walks straight past it) and every user-entered name were
+  overwritten, with checksums recomputed. `fixtures/anonymise_dump.py` reproduces
+  it and a test fails the day the fixture is refreshed without re-anonymising.
 
 ## [0.3.19] - 2026-08-22
 
@@ -161,10 +686,9 @@ cloud accepted with `200 OK` and never delivered.
 ### Changed
 - **BREAKING for statistics** - `Water Total Quantity` and `Water Filter
   Quantity` now report **litres** instead of a unitless count. De'Longhi
-  machines publish these counters in millilitres (independently confirmed by
-  De'Longhi's own statistics sheet, by `sk7n4k3d/delonghi-ha` which applies
-  `scale=0.001` to the same datapoints, and by `PyDeLonghiAPI` which derives
-  lifetime litres as `d553 / 1000`), and Home Assistant's water device class
+  machines publish these counters in millilitres (confirmed against De'Longhi's
+  own statistics sheet, which is denominated in litres), and Home Assistant's
+  water device class
   works in litres. Existing installations have long-term statistics recorded
   without a unit, so Home Assistant will raise a "units changed" repair for
   these two entities; accepting it keeps history consistent with the new unit.

@@ -111,7 +111,7 @@ def test_get_devices_uses_request_json_and_maps_response() -> None:
     devices = asyncio.run(client.async_get_devices())
 
     assert [(method, url) for method, url, _kwargs in session.calls] == [
-        ("GET", f"{const.AYLA_EU_ADS_URL}/apiv1/devices.json")
+        ("GET", f"{const.AYLA_REGIONS[const.REGION_EU]['ads_url']}/apiv1/devices.json")
     ]
     assert devices == [
         ayla_client.AylaDevice(
@@ -155,7 +155,7 @@ def test_get_properties_uses_request_json_and_indexes_by_name() -> None:
     assert [(method, url) for method, url, _kwargs in session.calls] == [
         (
             "GET",
-            f"{const.AYLA_EU_ADS_URL}/apiv1/dsns/dsn-1/properties.json",
+            f"{const.AYLA_REGIONS[const.REGION_EU]['ads_url']}/apiv1/dsns/dsn-1/properties.json",
         )
     ]
     assert properties == {"temperature": temperature}

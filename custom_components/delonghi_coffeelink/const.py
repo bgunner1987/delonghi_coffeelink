@@ -4,13 +4,43 @@ from __future__ import annotations
 DOMAIN = "delonghi_coffeelink"
 MANUFACTURER = "De'Longhi"
 
+# Where the device page's "Visit" link goes.
+#
+# NOT the machine's own IP, which is what this used to be. The Ayla Wi-Fi module
+# listens on port 80 but serves nothing: every path answers 404, so "Visit" was a
+# dead end on every machine, not just an unlucky one. There is no device web UI
+# to point at, so the link goes where it can actually help - the project, which
+# is also the only place to report what the machine did.
+#
+# Kept in step with `documentation` in manifest.json by a test.
+PROJECT_URL = "https://github.com/actabi/delonghi_coffeelink"
+
 # Extracted from Coffee Link APK v4.9.6
-APP_ID = "DLonghiCoffeeIdKit-sQ-id"
-APP_SECRET = "DLonghiCoffeeIdKit-HT6b0VNd4y6CSha9ivM5k8navLw"
 GIGYA_API_KEY = "3_e5qn7USZK-QtsIso1wCelqUKAK_IVEsYshRIssQ-X-k55haiZXmKWDHDRul2e5Y2"
+# Gigya is the same for every region: only the Ayla cloud is partitioned.
 GIGYA_BASE_URL = "https://accounts.eu1.gigya.com"
-AYLA_EU_ADS_URL = "https://ads-eu.aylanetworks.com"
-AYLA_EU_USER_URL = "https://user-field-eu.aylanetworks.com"
+
+# Ayla cloud per region (issue #60). The machine lives on ONE of them: a North
+# American account signs in fine on the EU cloud (Gigya is global) and then
+# lists zero devices - "No DeLonghi devices found on this account". Each region
+# has its own app_id/secret pair, both shipped in the Coffee Link APK.
+REGION_EU = "eu"
+REGION_US = "us"
+DEFAULT_REGION = REGION_EU
+AYLA_REGIONS: dict[str, dict[str, str]] = {
+    REGION_EU: {
+        "app_id": "DLonghiCoffeeIdKit-sQ-id",
+        "app_secret": "DLonghiCoffeeIdKit-HT6b0VNd4y6CSha9ivM5k8navLw",
+        "user_url": "https://user-field-eu.aylanetworks.com",
+        "ads_url": "https://ads-eu.aylanetworks.com",
+    },
+    REGION_US: {
+        "app_id": "DeLonghiCoffeeIdKit-yA-id",
+        "app_secret": "DeLonghiCoffeeIdKit-2oUcfCkA0pUIACH8jSCwWsf1RcU",
+        "user_url": "https://user-field.aylanetworks.com",
+        "ads_url": "https://ads-field.aylanetworks.com",
+    },
+}
 
 # Polling
 DEFAULT_SCAN_INTERVAL = 30  # seconds
@@ -37,6 +67,20 @@ INTEGRATION_CLOUD_APP_ID = 0xC0FFEE11
 
 APP_ID_PROPERTY = "app_id"  # machine property: current session holder
 CONNECT_REFRESH_INTERVAL = 240  # refresh before 4*60s (device timeout ~300s)
+# Soul-style monitor keepalive (issue #14). The machine publishes d302_monitor -
+# its live status - only when an app session is (re)written to `device_connected`;
+# it does NOT push status changes on its own. So this interval is not just a
+# session timeout guard, it is the status sensor's resolution.
+#
+# MUST stay strictly below DEFAULT_SCAN_INTERVAL. With the two equal, the
+# `now - last < INTERVAL` guard in the coordinator skipped roughly every other
+# poll: the keepalive is stamped a few hundred ms into a poll, so the next poll
+# arrives a hair under one interval later and the write slips a whole cycle.
+# Measured on the reference Soul - successive `device_connected` writes were
+# +61 / +30 / +31 / +60 s. Since this interval IS the status resolution, that
+# silently halved it. Half the interval keeps every scheduled poll carrying a
+# write while still rate-limiting refreshes triggered by button presses.
+MONITOR_KEEPALIVE_INTERVAL = DEFAULT_SCAN_INTERVAL // 2
 CONNECT_SETTLE_DELAY = 4  # sleep after POST connect (background tasks only)
 CONNECT_CONFIRM_TIMEOUT = 300  # poll app_id after POST (Eletta; can exceed 180s on bad cloud days)
 CONNECT_CONFIRM_POLL_INTERVAL = 1  # seconds between app_id polls during confirm
@@ -44,14 +88,37 @@ CONNECT_CONFIRM_ERROR_BACKOFF_MAX = 30  # cap failed app_id poll backoff
 CONNECT_RETRY_BACKOFF_INITIAL = 15  # first new session attempt after a real failure
 CONNECT_RETRY_BACKOFF_MAX = 300  # cap repeated session-connect failures
 
+# Every Ayla call is bounded. The session comes from Home Assistant
+# (async_get_clientsession), which inherits aiohttp's default ceiling of 300 s
+# total - not unbounded, but far too long here: a poll makes three calls, so a
+# stalled cloud could hold the integration for a quarter of an hour with nothing
+# surfaced, and the monitor keepalive writing every 15 s would queue behind it.
+# 30 s brings the worst case to about 90 s and lets the existing retry path do
+# its job instead.
+CLOUD_HTTP_TIMEOUT = 30  # seconds, per request
+
 # Ayla HTTP resilience (502/503/504 gateway timeouts seen on ads-eu.aylanetworks.com).
 CLOUD_HTTP_RETRY_COUNT = 2
 CLOUD_HTTP_RETRY_BACKOFF = 1.5  # seconds; multiplied by attempt index
 CLOUD_TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
+# Second line of defence, behind the HTTP retry above: keep serving the last good
+# data for this many CONSECUTIVE failed polls before admitting the device is
+# unavailable (~2 min at a 30 s interval).
+#
+# A coordinator's failure blast radius is every entity it owns. One UpdateFailed
+# takes every non-numeric entity of the device `-> unavailable` and the next poll
+# writes them all back - and Home Assistant's logbook renders BOTH edges of a
+# `button` as "Pressed", because a button's state IS its last-press timestamp. So
+# a single gateway hiccup fabricates a full sweep of beverage presses that were
+# never made, on a machine whose lifetime counters never moved. Observed on
+# ECAM610.55: ten such blips in seven days, every one lasting exactly one poll.
+TRANSIENT_FAILURE_TOLERANCE = 3
 
 # Config
 CONF_EMAIL = "email"
 CONF_PASSWORD = "password"
+# Absent from entries created before 0.3.26: those read as DEFAULT_REGION.
+CONF_REGION = "region"
 
 # CRC16 AUG-CCITT
 CRC_POLY = 0x1021
@@ -62,6 +129,35 @@ CMD_PREFIX = 0x0d       # App -> machine
 CMD_RESPONSE_PREFIX = 0xd0  # Machine -> app
 CMD_LENGTH = 0x0d       # 13 bytes payload
 CMD_FAMILY_BREW = bytes([0x83, 0xf0])  # Brew beverage command family
+
+# Machine->app blob families. The machine wraps almost everything it stores in
+# the same `d0 <len> <family 2B> ... <crc16>` envelope, so the family bytes -
+# never the property name, which differs per model - say what a datapoint is.
+# See catalog.py for the grammar.
+BLOB_FAMILY_DESCRIPTOR = bytes([0xb0, 0xf0])       # factory min/default/max
+BLOB_FAMILY_PROFILE_RECIPE = bytes([0xa6, 0xf0])   # per-profile current values
+BLOB_FAMILY_PRIORITY = bytes([0xa8, 0xf0])         # per-profile ordered short list
+BLOB_FAMILY_PROFILE_NAMES = bytes([0xa4, 0xf0])
+BLOB_FAMILY_CUSTOM_NAMES = bytes([0xaa, 0xf0])
+BLOB_FAMILY_BEAN_NAMES = bytes([0xba, 0xf0])
+
+# The families that carry text the household typed in. Their structure is safe
+# to log; their content is a first name.
+TEXT_BLOB_FAMILIES = frozenset(
+    {BLOB_FAMILY_PROFILE_NAMES, BLOB_FAMILY_CUSTOM_NAMES, BLOB_FAMILY_BEAN_NAMES}
+)
+# The families the recipe diagnostic may render. Deliberately NOT the whole
+# 0xd0 envelope: the serial number (family a1 0f), the settings PIN (95 0f),
+# the monitor blob (75 0f) and the response channel (a9 f0) wear it too, and
+# that dump is meant to be pasted into public issue reports.
+DUMPABLE_BLOB_FAMILIES = frozenset(
+    {
+        BLOB_FAMILY_DESCRIPTOR,
+        BLOB_FAMILY_PROFILE_RECIPE,
+        BLOB_FAMILY_PRIORITY,
+        *TEXT_BLOB_FAMILIES,
+    }
+)
 
 # Eletta Explore (oem_model=DL-striker-cb) beverage frames carry a variable
 # length recipe block terminated by this 2-byte trailer, then the CRC. The Soul
@@ -83,6 +179,29 @@ POWER_STANDBY_PARAMS = bytes([0x01, 0x01])
 # Session refresh / deep-standby nudge (DlghIoT refresh(), params 03 02, CRC 5640).
 POWER_SESSION_REFRESH_PARAMS = bytes([0x03, 0x02])
 
+# User-profile switch family (0xa9 0xf0). The app switches the machine's active
+# profile (1..5) with a 7-byte frame plus timestamp on the command property:
+#     0d 06 a9 f0 <profile> <crc16 2B> <unix ts 4B BE>
+# and the machine answers on the response property with
+#     d0 07 a9 f0 <profile> <status> <crc16 2B> <unix ts 4B BE>
+# Proof in the repo: tests/fixtures/soul_properties.json carries the pair
+# data_request  = 0d 06 a9 f0 01 d7 c0 69 e8 c5 ee   (crc16 over the first 5 bytes)
+# data_response = d0 07 a9 f0 01 00 3b 3c 69 e8 c5 f0 (two seconds later).
+# status 0x00 is "accepted"; a sibling BLE project saw 0x01 for a guest profile.
+# This family is the "response channel" deliberately kept out of
+# DUMPABLE_BLOB_FAMILIES above - it is a live channel, not a recipe.
+# The reply only ever answers a switch someone SENT: a profile changed on the
+# machine's own panel produces no cloud traffic at all (reference PrimaDonna
+# Soul, 2026-09-09 - while the machine was online and publishing, a panel
+# switch left the monitor bytes and both command channels untouched), which is
+# why the integration only sends this frame and keeps no active-profile state.
+CMD_FAMILY_PROFILE = bytes([0xa9, 0xf0])
+PROFILE_RESPONSE_OK = 0x00
+# The only property known to carry the active profile as a plain integer, seen
+# on Eletta-family dumps; it does not exist on the Soul. Named here so the
+# recipe dump does not treat it as a blob (see command_builder.recipe_dump_lines).
+ACTIVE_PROFILE_PROPERTY = "d286_mach_sett_profile"
+
 # Machine monitor - operational state published by the machine. Status codes
 # from the DlghIoT client (framagit.org/mattgk/dlghiot), contributed via PR #5.
 #
@@ -94,6 +213,23 @@ POWER_SESSION_REFRESH_PARAMS = bytes([0x03, 0x02])
 # never writes to) and carrying bytes proves nothing either (they could be a
 # stale or truncated packet).
 MONITOR_PROPERTY_CANDIDATES = ["d302_monitor_machine", "d302_monitor"]
+
+# How old the monitor datapoint may get before Machine Status stops asserting it.
+#
+# Polling proves the INTEGRATION is alive, never that the DATA is. The machine
+# publishes its monitor blob only when prompted (issue #14), so a machine whose
+# cloud link has wedged keeps `connection_status: Online`, keeps every entity
+# available, and keeps Machine Status reporting whatever it last said - for days.
+# Observed on a PrimaDonna Soul: the module answered ICMP and Ayla reported it
+# connected, while of 311 datapoints the only two written in 44 h were the two
+# the integration writes itself. Machine Status read a confident `standby`
+# throughout, and the automations keyed on it simply never fired.
+#
+# Ayla timestamps every datapoint with `data_updated_at`; this is the age past
+# which that timestamp is treated as evidence of silence rather than of standby.
+# Generous on purpose - it must clear a poll, the retry budget and a tolerated
+# run of transient failures without ever flapping.
+MONITOR_MAX_AGE = 6 * DEFAULT_SCAN_INTERVAL  # seconds
 
 # How long the cloud's connection_status is trusted enough to REFUSE a command.
 # The status only refreshes on a successful poll, so a cloud outage or a broken
@@ -162,10 +298,18 @@ BEVERAGES = [
 #   - PrimaDonna Soul (DL-millcore): d700_tot_bev_b, d701_tot_bev_bw, d703_tot_bev_w, d825_descale_status
 #   - Eletta Explore (DL-striker-cb): d701_tot_bev_b (no milk/water/descale equivalents exposed)
 COUNTER_SENSORS = [
-    (["d700_tot_bev_b", "d701_tot_bev_b"], "total_beverages",       "Total Beverages",       "mdi:counter"),
+    # The b / bw / w / other suffixes are BLACK / BLACK+WHITE / WHITE / OTHER --
+    # not "beverages" / "milk drinks" / "water". Verified by arithmetic against a
+    # live PrimaDonna Soul (2026-09-01): d700 == espresso 4 + coffee 4633 +
+    # doppio 1 == 4638 exactly, and d703 == hot_milk == 24 exactly. d700 is
+    # therefore NOT the machine's lifetime total; that is d700 + d701 + d703 +
+    # d702, which on the reference machine is 4917 against a "Total Beverages"
+    # sensor reading 4638.
+    (["d700_tot_bev_b", "d701_tot_bev_b"], "total_beverages",       "Total Black Beverages", "mdi:counter"),
+    (["d702_tot_bev_other"],               "total_other_beverages", "Total Other Beverages", "mdi:counter"),
     (["d704_tot_bev_espressi"],            "total_espresso",        "Total Espresso",        "mdi:coffee"),
-    (["d701_tot_bev_bw"],                  "total_milk_drinks",     "Total Milk Drinks",     "mdi:cup"),
-    (["d703_tot_bev_w"],                   "total_water",           "Total Water",           "mdi:water"),
+    (["d701_tot_bev_bw"],                  "total_milk_drinks",     "Total Coffee + Milk Beverages", "mdi:cup"),
+    (["d703_tot_bev_w"],                   "total_water",           "Total Milk-Only Beverages", "mdi:cup-outline"),
     (["d705_tot_id1_espr"],                "total_espresso_alt",    "Total Espresso Alt",    "mdi:coffee"),
     (["d706_tot_id2_coffee"],              "total_coffee",          "Total Coffee",          "mdi:coffee"),
     (["d707_tot_id3_long"],                "total_long_coffee",     "Total Long Coffee",     "mdi:coffee"),
@@ -182,7 +326,20 @@ COUNTER_SENSORS = [
     (["d718_id16_hotwater"],               "total_hot_water",       "Total Hot Water",       "mdi:water"),
     (["d719_id22_tea"],                    "total_tea",             "Total Tea",             "mdi:tea"),
     (["d720_tot_id23_coffee_pot"],         "total_coffee_pot",      "Total Coffee Pot",      "mdi:coffee-maker"),
+    # ids 24/25/26 have buttons in BEVERAGES and counters on the machine, but were
+    # never exposed - every other id from 1 to 27 was. Confirmed against a live
+    # PrimaDonna Soul, which publishes all three (id26 is the machine's name for
+    # the Mug to Go beverage, 0x1a).
+    (["d727_id24_cortado"],                "total_cortado",         "Total Cortado",         "mdi:coffee"),
+    (["d728_id25_long_black"],             "total_long_black",      "Total Long Black",      "mdi:coffee"),
+    (["d729_id26_travel_mug"],             "total_mug_to_go",       "Total Mug to Go",       "mdi:coffee-to-go"),
     (["d730_tot_id27_brew_over_ice"],      "total_brew_over_ice",   "Total Brew Over Ice",   "mdi:coffee"),
+    # WARNING: the d-numbers below are NOT stable across models. On the reference
+    # PrimaDonna Soul these six numbers carry entirely different datapoints -
+    # d731_pregr_coff_cnt, d732_taste_b_bw, d735_b_water_qty,
+    # d736_bw_coff_water_qty, d737_bw_milk_time_qty, d738_espressi_water_qty.
+    # Matching is by EXACT full name, which is the only reason none of them are
+    # picked up and mislabelled. Never relax this to a prefix or a number.
     (["d731_tot_mug_hot"],                 "total_mug_hot",         "Total Mug Hot",         "mdi:coffee-to-go"),
     (["d732_tot_mug_cold"],                "total_mug_cold",        "Total Mug Cold",        "mdi:coffee-to-go"),
     (["d735_iced_bev"],                    "total_iced_bev",        "Total Iced Beverages",  "mdi:snowflake"),
@@ -210,9 +367,8 @@ COUNTER_SENSORS = [
 MEASUREMENT_WATER_LITERS = "water_liters"
 
 # De'Longhi machines report water volumes in millilitres, while Home Assistant's
-# water device class works in litres. Sources: DeLonghi's own statistics sheet
-# is in litres, sk7n4k3d/delonghi-ha applies scale=0.001 to the same datapoints,
-# and PyDeLonghiAPI derives lifetime litres as d553 / 1000 (see issue #19).
+# water device class works in litres. Confirmed against De'Longhi's own
+# statistics sheet, which is denominated in litres (see issue #19).
 COUNTER_MEASUREMENTS: dict[str, str] = {
     "water_total_quantity": MEASUREMENT_WATER_LITERS,
     "water_filter_quantity": MEASUREMENT_WATER_LITERS,
@@ -225,8 +381,6 @@ COUNTER_MEASUREMENTS: dict[str, str] = {
 INFO_SENSORS = [
     (["software_version"], "software_version", "Software Version", "mdi:chip"),
 ]
-
-PLATFORMS = ["sensor", "binary_sensor", "button", "switch"]
 
 # Service names
 SERVICE_SEND_RAW_COMMAND = "send_raw_command"
