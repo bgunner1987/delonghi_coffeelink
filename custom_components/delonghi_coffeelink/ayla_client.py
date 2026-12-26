@@ -3,18 +3,19 @@
 Auth chain: Gigya email/password login -> Gigya JWT (HMAC-SHA1 signed request)
  -> Ayla SSO sign-in -> Ayla access_token.
 """
+
 from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import dataclass, field
 import hashlib
 import hmac
 import json
 import logging
 import time
-import urllib.parse
-from dataclasses import dataclass, field
 from typing import Any
+import urllib.parse
 
 import aiohttp
 
@@ -22,8 +23,8 @@ from .const import (
     APP_ID_PROPERTY,
     AYLA_REGIONS,
     CLOUD_HTTP_RETRY_BACKOFF,
-    CLOUD_HTTP_TIMEOUT,
     CLOUD_HTTP_RETRY_COUNT,
+    CLOUD_HTTP_TIMEOUT,
     CLOUD_TRANSIENT_HTTP_CODES,
     DEFAULT_REGION,
     GIGYA_API_KEY,
@@ -257,7 +258,9 @@ class DelonghiAylaClient:
         ) as resp:
             body = json.loads(await resp.text())
         if body.get("errorCode") != 0:
-            raise AuthError(f"Gigya login failed: {body.get('errorMessage')} (code {body.get('errorCode')})")
+            raise AuthError(
+                f"Gigya login failed: {body.get('errorMessage')} (code {body.get('errorCode')})"
+            )
 
         session_token = body["sessionInfo"]["sessionToken"]
         session_secret = body["sessionInfo"]["sessionSecret"]
@@ -273,11 +276,14 @@ class DelonghiAylaClient:
             "nonce": nonce,
         }
         sorted_params = "&".join(
-            f"{k}={urllib.parse.quote(str(v), safe='')}" for k, v in sorted(params.items())
+            f"{k}={urllib.parse.quote(str(v), safe='')}"
+            for k, v in sorted(params.items())
         )
         base_str = f"POST&{urllib.parse.quote(url, safe='')}&{urllib.parse.quote(sorted_params, safe='')}"
         sig = base64.b64encode(
-            hmac.new(base64.b64decode(session_secret), base_str.encode(), hashlib.sha1).digest()
+            hmac.new(
+                base64.b64decode(session_secret), base_str.encode(), hashlib.sha1
+            ).digest()
         ).decode()
         params["sig"] = sig
         async with self._session.post(url, data=params, timeout=_TIMEOUT) as resp:
@@ -315,9 +321,7 @@ class DelonghiAylaClient:
             op="get devices",
         )
         if not isinstance(data, list):
-            raise CloudError(
-                f"get devices: expected a list, got {type(data).__name__}"
-            )
+            raise CloudError(f"get devices: expected a list, got {type(data).__name__}")
 
         devices: list[AylaDevice] = []
         for index, wrap in enumerate(data):
@@ -351,8 +355,7 @@ class DelonghiAylaClient:
         )
         if not isinstance(data, list):
             raise CloudError(
-                "get properties: expected a list, "
-                f"got {type(data).__name__}"
+                f"get properties: expected a list, got {type(data).__name__}"
             )
 
         props: dict[str, Any] = {}
@@ -394,7 +397,9 @@ class DelonghiAylaClient:
         """Fetch a single device property (fallback when coordinator.data is empty)."""
         await self.async_ensure_auth()
         url = f"{self.ads_url}/apiv1/dsns/{dsn}/properties/{property_name}.json"
-        async with self._session.get(url, headers=self._auth_headers(), timeout=_TIMEOUT) as resp:
+        async with self._session.get(
+            url, headers=self._auth_headers(), timeout=_TIMEOUT
+        ) as resp:
             if resp.status != 200:
                 text = await resp.text()
                 raise CloudError(
@@ -403,7 +408,9 @@ class DelonghiAylaClient:
             data = await resp.json()
         prop = data.get("property")
         if not isinstance(prop, dict):
-            raise CloudError(f"get_property {property_name}: unexpected response {data!r}")
+            raise CloudError(
+                f"get_property {property_name}: unexpected response {data!r}"
+            )
         return prop
 
     async def async_get_property_resilient(
@@ -419,7 +426,9 @@ class DelonghiAylaClient:
         )
         prop = data.get("property")
         if not isinstance(prop, dict):
-            raise CloudError(f"get_property {property_name}: unexpected response {data!r}")
+            raise CloudError(
+                f"get_property {property_name}: unexpected response {data!r}"
+            )
         raw = prop.get("value")
         _LOGGER.debug(
             "Property %s dsn=%s value=%s",

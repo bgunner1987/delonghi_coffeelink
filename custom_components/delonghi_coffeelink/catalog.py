@@ -76,6 +76,7 @@ is missing:
   set of drinks the machine can make - see below - so a drink can be missing
   from every one of them and still be brewed daily.
 """
+
 from __future__ import annotations
 
 import base64
@@ -170,7 +171,7 @@ def _b64_bytes(value: Any) -> bytes | None:
         return None
     try:
         return base64.b64decode(clean[: len(clean) // 4 * 4], validate=True)
-    except (ValueError, binascii.Error):
+    except ValueError, binascii.Error:
         return None
 
 
@@ -189,7 +190,7 @@ def blob_family(value: Any) -> bytes | None:
         return None
     try:
         raw = base64.b64decode(head, validate=True)
-    except (ValueError, binascii.Error):
+    except ValueError, binascii.Error:
         return None
     return bytes(raw[2:4]) if raw[0] == BLOB_PREFIX else None
 
@@ -307,7 +308,7 @@ def decode_text(payload: bytes) -> str | None:
     """
     try:
         text = payload.decode("utf-16-be", errors="ignore")
-    except (UnicodeDecodeError, ValueError):
+    except UnicodeDecodeError, ValueError:
         return None
     name = text.split("\x00", 1)[0].strip()
     return name or None
@@ -649,7 +650,9 @@ def catalog_summary(catalog: dict | None) -> str:
     beverages = catalog["beverages"]
     stats = catalog["stats"]
     listed = sum(1 for item in beverages.values() if item["in_priority_list"] is True)
-    unlisted = sum(1 for item in beverages.values() if item["in_priority_list"] is False)
+    unlisted = sum(
+        1 for item in beverages.values() if item["in_priority_list"] is False
+    )
     custom = sum(1 for item in beverages.values() if item["kind"] == "custom")
     defined = sum(1 for item in beverages.values() if item["defined"] is True)
     with_ranges = sum(1 for item in beverages.values() if item["ranges"])

@@ -15,6 +15,7 @@ To add first-class support for a new model, add a ``ModelProfile`` subclass with
 its ``matches()`` rule and (if it needs the learn-and-replay path) set
 ``learns_from_app = True``. Nothing else in the integration has to change.
 """
+
 from __future__ import annotations
 
 import time
@@ -204,14 +205,18 @@ class ElettaProfile(ModelProfile):
         """
         if signature is None:
             return None
-        return build_profile_encoded(profile_id, timestamp=timestamp, signature=signature)
+        return build_profile_encoded(
+            profile_id, timestamp=timestamp, signature=signature
+        )
 
 
 # Most specific first; the generic default is applied explicitly in profile_for.
 PROFILES: tuple[type[ModelProfile], ...] = (SoulProfile, ElettaProfile)
 
 
-def profile_for(oem_model: str | None, command_property: str | None = None) -> ModelProfile:
+def profile_for(
+    oem_model: str | None, command_property: str | None = None
+) -> ModelProfile:
     """Pick the behaviour profile for a device.
 
     Matches a known ``oem_model`` first. For an unknown model we default to the

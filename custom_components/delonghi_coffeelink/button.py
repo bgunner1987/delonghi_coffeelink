@@ -1,4 +1,5 @@
 """Button platform for DeLonghi Coffee Link - one button per beverage."""
+
 from __future__ import annotations
 
 import logging
@@ -35,7 +36,9 @@ async def async_setup_entry(
         entities.append(DelonghiWakeButton(coord))
         entities.append(DelonghiStandbyButton(coord))
         for bev_id, key, friendly, icon in BEVERAGES:
-            entities.append(DelonghiStartBeverageButton(coord, bev_id, key, friendly, icon))
+            entities.append(
+                DelonghiStartBeverageButton(coord, bev_id, key, friendly, icon)
+            )
         entities.append(DelonghiStopButton(coord))
         entities.append(DelonghiDumpRecipesButton(coord))
         # One button per profile the machine's display offers; a machine that

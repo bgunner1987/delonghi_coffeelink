@@ -1,9 +1,10 @@
 """Sensor platform for DeLonghi Coffee Link."""
+
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+import logging
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -20,7 +21,6 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from .ayla_client import normalize_signed_app_id
-from .counters import counter_breakdown, parse_counter_value, parse_water_volume_liters
 from .const import (
     APP_ID_PROPERTY,
     CONNECTION_STATUS_OPTIONS,
@@ -29,13 +29,14 @@ from .const import (
     DOMAIN,
     INFO_SENSORS,
     INTEGRATION_CLOUD_APP_ID,
-    MANUFACTURER,
-    PROJECT_URL,
     MACHINE_STATUS_OPTIONS,
+    MANUFACTURER,
     MEASUREMENT_WATER_LITERS,
+    PROJECT_URL,
     normalize_connection_status,
 )
 from .coordinator import DelonghiCoordinator
+from .counters import counter_breakdown, parse_counter_value, parse_water_volume_liters
 
 _HA_CLOUD_SESSION_APP_ID = normalize_signed_app_id(INTEGRATION_CLOUD_APP_ID)
 
@@ -93,18 +94,20 @@ async def async_setup_entry(
             if prop_name is None:
                 _LOGGER.debug(
                     "Skipping counter '%s' for dsn=%s: none of %s present",
-                    key, coord.device.dsn, candidates,
+                    key,
+                    coord.device.dsn,
+                    candidates,
                 )
                 continue
-            entities.append(
-                DelonghiCounterSensor(coord, prop_name, key, icon)
-            )
+            entities.append(DelonghiCounterSensor(coord, prop_name, key, icon))
         for candidates, key, _friendly, icon in INFO_SENSORS:
             prop_name = _resolve_property(coord.data, candidates)
             if prop_name is None:
                 _LOGGER.debug(
                     "Skipping info sensor '%s' for dsn=%s: none of %s present",
-                    key, coord.device.dsn, candidates,
+                    key,
+                    coord.device.dsn,
+                    candidates,
                 )
                 continue
             entities.append(DelonghiInfoSensor(coord, prop_name, key, icon))
@@ -121,7 +124,9 @@ async def async_setup_entry(
 class _Base(CoordinatorEntity[DelonghiCoordinator], SensorEntity):
     _attr_has_entity_name = True
 
-    def __init__(self, coord: DelonghiCoordinator, unique_suffix: str, icon: str) -> None:
+    def __init__(
+        self, coord: DelonghiCoordinator, unique_suffix: str, icon: str
+    ) -> None:
         super().__init__(coord)
         self._attr_unique_id = f"{coord.device.dsn}_{unique_suffix}"
         self._attr_translation_key = unique_suffix
@@ -349,7 +354,7 @@ def _parse_cloud_session_app_id(raw: Any) -> int | None:
         return None
     try:
         return normalize_signed_app_id(int(str(raw).strip()))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
@@ -381,9 +386,7 @@ class DelonghiCloudSessionAppIdSensor(_Base):
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
     def __init__(self, coord: DelonghiCoordinator) -> None:
-        super().__init__(
-            coord, "cloud_session_app_id", "mdi:key-chain"
-        )
+        super().__init__(coord, "cloud_session_app_id", "mdi:key-chain")
 
     @property
     def native_value(self) -> int | None:
@@ -396,9 +399,7 @@ class DelonghiCloudSessionAppIdSensor(_Base):
     def extra_state_attributes(self) -> dict[str, Any]:
         app_id = self.native_value
         attrs: dict[str, Any] = {
-            "holder": _cloud_session_holder(
-                app_id, self.coordinator.own_cloud_app_id
-            ),
+            "holder": _cloud_session_holder(app_id, self.coordinator.own_cloud_app_id),
             "session_id_source": (
                 "device_signature"
                 if self.coordinator.uses_device_cloud_app_id
@@ -423,9 +424,7 @@ class DelonghiLastCommandSensor(_Base):
     _attr_entity_category = EntityCategory.DIAGNOSTIC
 
     def __init__(self, coord: DelonghiCoordinator) -> None:
-        super().__init__(
-            coord, "last_captured_command", "mdi:radar"
-        )
+        super().__init__(coord, "last_captured_command", "mdi:radar")
 
     @property
     def native_value(self) -> str | None:

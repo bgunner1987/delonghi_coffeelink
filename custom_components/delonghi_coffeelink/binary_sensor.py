@@ -8,6 +8,7 @@ Eletta Explore) - so the PrimaDonna Soul gets no binary sensors and is untouched
 
 Bit layout derived from the DlghIoT client (TischenkoArseny, PR #9 / issue #7).
 """
+
 from __future__ import annotations
 
 from typing import Any
@@ -40,7 +41,7 @@ def _prop_int(data: dict[str, Any] | None, prop_name: str) -> int:
         return 0
     try:
         return int(str(val).strip())
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return 0
 
 
@@ -70,7 +71,9 @@ class _Base(CoordinatorEntity[DelonghiCoordinator], BinarySensorEntity):
     _attr_has_entity_name = True
     _attr_device_class = BinarySensorDeviceClass.PROBLEM
 
-    def __init__(self, coord: DelonghiCoordinator, unique_suffix: str, icon: str) -> None:
+    def __init__(
+        self, coord: DelonghiCoordinator, unique_suffix: str, icon: str
+    ) -> None:
         super().__init__(coord)
         self._attr_unique_id = f"{coord.device.dsn}_{unique_suffix}"
         self._attr_translation_key = unique_suffix

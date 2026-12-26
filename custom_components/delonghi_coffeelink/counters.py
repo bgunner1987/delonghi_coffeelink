@@ -9,6 +9,7 @@ own (see tests/test_counters.py). Two value shapes exist across models:
   the sensor ``unknown`` before #7. For those, the sensor state is the sum of
   the integer sub-values and the raw object is exposed as attributes.
 """
+
 from __future__ import annotations
 
 import json
@@ -42,12 +43,12 @@ def parse_counter_value(val: Any) -> int | None:
         for sub in data.values():
             try:
                 total += int(sub)
-            except (ValueError, TypeError):
+            except ValueError, TypeError:
                 pass
         return total
     try:
         return int(val_str)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 

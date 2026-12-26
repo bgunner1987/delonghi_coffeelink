@@ -1,12 +1,13 @@
 """DataUpdateCoordinator for DeLonghi Coffee Link."""
+
 from __future__ import annotations
 
 import asyncio
-import logging
-import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
+import logging
+import time
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -14,10 +15,22 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .ayla_client import AylaDevice, CloudError, DelonghiAylaClient, normalize_signed_app_id
+from .ayla_client import (
+    AylaDevice,
+    CloudError,
+    DelonghiAylaClient,
+    normalize_signed_app_id,
+)
+from .catalog import (
+    build_catalog,
+    catalog_beverage_ids,
+    catalog_fingerprint,
+    catalog_profile_labels,
+    catalog_profile_slots,
+    catalog_summary,
+)
 from .command_builder import (
     app_id_from_signature,
-    builder_structural_b64,
     build_profile_encoded,
     build_profile_with_session_tail_encoded,
     build_session_refresh_encoded,
@@ -25,6 +38,7 @@ from .command_builder import (
     build_standby_with_session_tail_encoded,
     build_wake_encoded,
     build_wake_with_session_tail_encoded,
+    builder_structural_b64,
     decode_command,
     deserialize_learned_frames,
     first_device_signature,
@@ -35,14 +49,6 @@ from .command_builder import (
     serialize_learned_frames,
     summarize_decoded,
     validate_replayed_wake_frame,
-)
-from .catalog import (
-    build_catalog,
-    catalog_beverage_ids,
-    catalog_fingerprint,
-    catalog_profile_labels,
-    catalog_profile_slots,
-    catalog_summary,
 )
 from .const import (
     ACTION_STOP,
@@ -423,7 +429,9 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 catalog_summary(catalog),
             )
         except Exception:  # noqa: BLE001 - diagnostic must never break the poll
-            _LOGGER.debug("Beverage catalogue parse failed; keeping previous", exc_info=True)
+            _LOGGER.debug(
+                "Beverage catalogue parse failed; keeping previous", exc_info=True
+            )
 
     def user_profile_slots(self) -> list[int]:
         """The user-profile slots the machine declared, sorted; empty when unknown."""
@@ -659,7 +667,9 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         _LOGGER.info(
             "Cloud session id for dsn=%s is now %s (%d / 0x%08x)",
             self.device.dsn,
-            "the machine's own signature" if new_id is not None else "the default constant",
+            "the machine's own signature"
+            if new_id is not None
+            else "the default constant",
             own,
             own & 0xFFFFFFFF,
         )
@@ -675,7 +685,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return None
         try:
             return normalize_signed_app_id(int(str(raw).strip()))
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return None
 
     def _app_id_from_props(self, props: dict[str, Any]) -> int | None:
@@ -801,7 +811,9 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._session_connect_failures = 0
         self._session_retry_not_before = 0.0
 
-    def _record_session_connect_failure(self, reason: str, *, exc_info: bool = False) -> None:
+    def _record_session_connect_failure(
+        self, reason: str, *, exc_info: bool = False
+    ) -> None:
         """Throttle later cold-connect attempts after a real failure."""
         self._session_connect_failures += 1
         exponent = min(self._session_connect_failures - 1, 10)
@@ -929,7 +941,9 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _profile_command_value(self, profile_id: int, ts: int) -> str:
         """Build profile-switch frame for ECAM models (session tail), like standby."""
-        return build_profile_with_session_tail_encoded(profile_id, self._integration_app_id, ts)
+        return build_profile_with_session_tail_encoded(
+            profile_id, self._integration_app_id, ts
+        )
 
     def _session_is_fresh(self, app_id: int | None) -> bool:
         now = time.time()
@@ -978,8 +992,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 else:
                     self._revert_foreign_app_id_if_session_clear(app_id)
                     _LOGGER.debug(
-                        "Cold cloud session connect starting dsn=%s "
-                        "(app_id before=%s)",
+                        "Cold cloud session connect starting dsn=%s (app_id before=%s)",
                         self.device.dsn,
                         app_id,
                     )
@@ -993,7 +1006,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         raise self._session_error("cloud_session_failed")
                     self._last_connect_at = time.time()
             self._reset_session_connect_backoff()
-        except (HomeAssistantError, asyncio.CancelledError):
+        except HomeAssistantError, asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001 - never send after connect failure
             self._record_session_connect_failure(
@@ -1137,7 +1150,9 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Prefer the cloud's datapoint timestamp to detect a new write (it also
         # catches the app re-sending byte-identical bytes); fall back to value.
         marker = prop.get("data_updated_at", value)
-        marker_attr = "_last_cmd_marker" if channel == "command" else "_last_resp_marker"
+        marker_attr = (
+            "_last_cmd_marker" if channel == "command" else "_last_resp_marker"
+        )
         previous = getattr(self, marker_attr)
         if marker == previous:
             return  # nothing new this poll
@@ -1163,19 +1178,27 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if origin == "app":
                 _LOGGER.warning(
                     "CAPTURED app->machine command on %s (dsn=%s): %s | %s",
-                    prop_name, self.device.dsn, value, summary,
+                    prop_name,
+                    self.device.dsn,
+                    value,
+                    summary,
                 )
             else:
                 _LOGGER.debug(
                     "Observed own command echoed on %s: %s | %s",
-                    prop_name, value, summary,
+                    prop_name,
+                    value,
+                    summary,
                 )
         else:
             decoded["captured_at"] = prop.get("data_updated_at")
             self.last_machine_response = decoded
             _LOGGER.debug(
                 "Machine->app response on %s (dsn=%s): %s | %s",
-                prop_name, self.device.dsn, value, summarize_decoded(decoded),
+                prop_name,
+                self.device.dsn,
+                value,
+                summarize_decoded(decoded),
             )
 
     def _record_sent(self, value: str) -> None:
@@ -1295,7 +1318,9 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return
             if self.learned_wake_frame != raw_b64:
                 self.learned_wake_frame = raw_b64
-                _LOGGER.info("Learned %s wake/power-on frame: %s", self.profile.key, raw_b64)
+                _LOGGER.info(
+                    "Learned %s wake/power-on frame: %s", self.profile.key, raw_b64
+                )
                 self._store.async_delay_save(
                     self._learned_storage_data, RECIPE_STORE_SAVE_DELAY
                 )
@@ -1344,7 +1369,9 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         async def _do() -> None:
             table = (
-                self.learned_stop_frames if action == ACTION_STOP else self.learned_start_frames
+                self.learned_stop_frames
+                if action == ACTION_STOP
+                else self.learned_start_frames
             )
             learned = table.get(beverage_id)
             value = self.profile.beverage_value(beverage_id, action, learned)
@@ -1461,7 +1488,9 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         await self._with_cloud_session(_do, "standby")
 
-    def unknown_profile_error(self, requested: object, slots: list[int]) -> HomeAssistantError:
+    def unknown_profile_error(
+        self, requested: object, slots: list[int]
+    ) -> HomeAssistantError:
         """The error for a profile the machine does not offer, for any caller."""
         return HomeAssistantError(
             translation_domain=DOMAIN,
@@ -1524,7 +1553,10 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._record_sent(value)
                 prop = self.command_property or COMMAND_PROPERTY_CANDIDATES[0]
                 _LOGGER.info(
-                    "Sending PROFILE cmd via %s: profile=%d value=%s", prop, profile_id, value
+                    "Sending PROFILE cmd via %s: profile=%d value=%s",
+                    prop,
+                    profile_id,
+                    value,
                 )
                 await self.client.async_set_property_value(self.device.dsn, prop, value)
                 await self.async_request_refresh()

@@ -1,4 +1,5 @@
 """Constants for the DeLonghi Coffee Link integration."""
+
 from __future__ import annotations
 
 DOMAIN = "delonghi_coffeelink"
@@ -82,7 +83,9 @@ CONNECT_REFRESH_INTERVAL = 240  # refresh before 4*60s (device timeout ~300s)
 # write while still rate-limiting refreshes triggered by button presses.
 MONITOR_KEEPALIVE_INTERVAL = DEFAULT_SCAN_INTERVAL // 2
 CONNECT_SETTLE_DELAY = 4  # sleep after POST connect (background tasks only)
-CONNECT_CONFIRM_TIMEOUT = 300  # poll app_id after POST (Eletta; can exceed 180s on bad cloud days)
+CONNECT_CONFIRM_TIMEOUT = (
+    300  # poll app_id after POST (Eletta; can exceed 180s on bad cloud days)
+)
 CONNECT_CONFIRM_POLL_INTERVAL = 1  # seconds between app_id polls during confirm
 CONNECT_CONFIRM_ERROR_BACKOFF_MAX = 30  # cap failed app_id poll backoff
 CONNECT_RETRY_BACKOFF_INITIAL = 15  # first new session attempt after a real failure
@@ -125,21 +128,21 @@ CRC_POLY = 0x1021
 CRC_INIT = 0x1D0F
 
 # Command structure
-CMD_PREFIX = 0x0d       # App -> machine
-CMD_RESPONSE_PREFIX = 0xd0  # Machine -> app
-CMD_LENGTH = 0x0d       # 13 bytes payload
-CMD_FAMILY_BREW = bytes([0x83, 0xf0])  # Brew beverage command family
+CMD_PREFIX = 0x0D  # App -> machine
+CMD_RESPONSE_PREFIX = 0xD0  # Machine -> app
+CMD_LENGTH = 0x0D  # 13 bytes payload
+CMD_FAMILY_BREW = bytes([0x83, 0xF0])  # Brew beverage command family
 
 # Machine->app blob families. The machine wraps almost everything it stores in
 # the same `d0 <len> <family 2B> ... <crc16>` envelope, so the family bytes -
 # never the property name, which differs per model - say what a datapoint is.
 # See catalog.py for the grammar.
-BLOB_FAMILY_DESCRIPTOR = bytes([0xb0, 0xf0])       # factory min/default/max
-BLOB_FAMILY_PROFILE_RECIPE = bytes([0xa6, 0xf0])   # per-profile current values
-BLOB_FAMILY_PRIORITY = bytes([0xa8, 0xf0])         # per-profile ordered short list
-BLOB_FAMILY_PROFILE_NAMES = bytes([0xa4, 0xf0])
-BLOB_FAMILY_CUSTOM_NAMES = bytes([0xaa, 0xf0])
-BLOB_FAMILY_BEAN_NAMES = bytes([0xba, 0xf0])
+BLOB_FAMILY_DESCRIPTOR = bytes([0xB0, 0xF0])  # factory min/default/max
+BLOB_FAMILY_PROFILE_RECIPE = bytes([0xA6, 0xF0])  # per-profile current values
+BLOB_FAMILY_PRIORITY = bytes([0xA8, 0xF0])  # per-profile ordered short list
+BLOB_FAMILY_PROFILE_NAMES = bytes([0xA4, 0xF0])
+BLOB_FAMILY_CUSTOM_NAMES = bytes([0xAA, 0xF0])
+BLOB_FAMILY_BEAN_NAMES = bytes([0xBA, 0xF0])
 
 # The families that carry text the household typed in. Their structure is safe
 # to log; their content is a first name.
@@ -162,7 +165,7 @@ DUMPABLE_BLOB_FAMILIES = frozenset(
 # Eletta Explore (oem_model=DL-striker-cb) beverage frames carry a variable
 # length recipe block terminated by this 2-byte trailer, then the CRC. The Soul
 # (DL-millcore) frame has no trailer (fixed 6-byte recipe). See command_builder.
-ELETTA_RECIPE_TRAILER = bytes([0x01, 0x0a])
+ELETTA_RECIPE_TRAILER = bytes([0x01, 0x0A])
 # oem_model prefix of the Eletta Explore family (app_data_request channel).
 ELETTA_OEM_PREFIX = "DL-striker"
 
@@ -171,7 +174,7 @@ ACTION_START = 0x01
 ACTION_STOP = 0x02
 
 # Power / Wake command family (0x84 0x0f)
-CMD_FAMILY_POWER = bytes([0x84, 0x0f])
+CMD_FAMILY_POWER = bytes([0x84, 0x0F])
 POWER_WAKE_PARAMS = bytes([0x02, 0x01])  # observed wake command payload
 # Standby (power off) payload - reported on Eletta (issue #1) and validated
 # live on the reference PrimaDonna Soul (machine powered off, 2026-06-07).
@@ -195,7 +198,7 @@ POWER_SESSION_REFRESH_PARAMS = bytes([0x03, 0x02])
 # Soul, 2026-09-09 - while the machine was online and publishing, a panel
 # switch left the monitor bytes and both command channels untouched), which is
 # why the integration only sends this frame and keeps no active-profile state.
-CMD_FAMILY_PROFILE = bytes([0xa9, 0xf0])
+CMD_FAMILY_PROFILE = bytes([0xA9, 0xF0])
 PROFILE_RESPONSE_OK = 0x00
 # The only property known to carry the active profile as a plain integer, seen
 # on Eletta-family dumps; it does not exist on the Soul. Named here so the
@@ -261,33 +264,34 @@ def normalize_connection_status(value: object) -> str:
     normalized = str(value).strip().lower() if value is not None else ""
     return normalized if normalized in CONNECTION_STATUS_OPTIONS else "unknown"
 
+
 # Default recipe params (from captured hot water command)
 # Bytes: temp_flag, reserved, quantity_low, quantity_high?, recipe_type, ???
-DEFAULT_RECIPE_PARAMS = bytes([0x0f, 0x00, 0xfa, 0x1b, 0x01, 0x06])
+DEFAULT_RECIPE_PARAMS = bytes([0x0F, 0x00, 0xFA, 0x1B, 0x01, 0x06])
 
 # Beverage definitions: (bev_id, key, display_name, icon)
 BEVERAGES = [
-    (0x01, "espresso",        "Espresso",         "mdi:coffee"),
-    (0x02, "coffee",          "Coffee",           "mdi:coffee"),
-    (0x03, "long_coffee",     "Long Coffee",      "mdi:coffee-outline"),
-    (0x04, "double_espresso", "Double Espresso",  "mdi:coffee"),
-    (0x05, "doppio",          "Doppio+",          "mdi:coffee"),
-    (0x06, "americano",       "Americano",        "mdi:coffee"),
-    (0x07, "cappuccino",      "Cappuccino",       "mdi:coffee"),
-    (0x08, "latte_macchiato", "Latte Macchiato",  "mdi:coffee"),
-    (0x09, "caffelatte",      "Caffe Latte",      "mdi:coffee"),
-    (0x0a, "flat_white",      "Flat White",       "mdi:coffee"),
-    (0x0b, "espresso_macchiato", "Espresso Macchiato", "mdi:coffee"),
-    (0x0c, "hot_milk",        "Hot Milk",         "mdi:cup"),
-    (0x0d, "cappuccino_doppio", "Cappuccino Doppio+", "mdi:coffee"),
-    (0x0f, "cappuccino_reverse", "Cappuccino Reverse", "mdi:coffee"),
-    (0x10, "hot_water",       "Hot Water",        "mdi:water"),
-    (0x16, "tea",             "Tea",              "mdi:tea"),
-    (0x17, "coffee_pot",      "Coffee Pot",       "mdi:coffee-maker"),
-    (0x18, "cortado",         "Cortado",          "mdi:coffee"),
-    (0x19, "long_black",      "Long Black",       "mdi:coffee"),
-    (0x1a, "mug_to_go",       "Mug to Go",        "mdi:coffee-to-go"),
-    (0x1b, "brew_over_ice",   "Brew Over Ice",    "mdi:coffee"),
+    (0x01, "espresso", "Espresso", "mdi:coffee"),
+    (0x02, "coffee", "Coffee", "mdi:coffee"),
+    (0x03, "long_coffee", "Long Coffee", "mdi:coffee-outline"),
+    (0x04, "double_espresso", "Double Espresso", "mdi:coffee"),
+    (0x05, "doppio", "Doppio+", "mdi:coffee"),
+    (0x06, "americano", "Americano", "mdi:coffee"),
+    (0x07, "cappuccino", "Cappuccino", "mdi:coffee"),
+    (0x08, "latte_macchiato", "Latte Macchiato", "mdi:coffee"),
+    (0x09, "caffelatte", "Caffe Latte", "mdi:coffee"),
+    (0x0A, "flat_white", "Flat White", "mdi:coffee"),
+    (0x0B, "espresso_macchiato", "Espresso Macchiato", "mdi:coffee"),
+    (0x0C, "hot_milk", "Hot Milk", "mdi:cup"),
+    (0x0D, "cappuccino_doppio", "Cappuccino Doppio+", "mdi:coffee"),
+    (0x0F, "cappuccino_reverse", "Cappuccino Reverse", "mdi:coffee"),
+    (0x10, "hot_water", "Hot Water", "mdi:water"),
+    (0x16, "tea", "Tea", "mdi:tea"),
+    (0x17, "coffee_pot", "Coffee Pot", "mdi:coffee-maker"),
+    (0x18, "cortado", "Cortado", "mdi:coffee"),
+    (0x19, "long_black", "Long Black", "mdi:coffee"),
+    (0x1A, "mug_to_go", "Mug to Go", "mdi:coffee-to-go"),
+    (0x1B, "brew_over_ice", "Brew Over Ice", "mdi:coffee"),
 ]
 
 # Counter properties to expose as sensors:
@@ -305,54 +309,124 @@ COUNTER_SENSORS = [
     # therefore NOT the machine's lifetime total; that is d700 + d701 + d703 +
     # d702, which on the reference machine is 4917 against a "Total Beverages"
     # sensor reading 4638.
-    (["d700_tot_bev_b", "d701_tot_bev_b"], "total_beverages",       "Total Black Beverages", "mdi:counter"),
-    (["d702_tot_bev_other"],               "total_other_beverages", "Total Other Beverages", "mdi:counter"),
-    (["d704_tot_bev_espressi"],            "total_espresso",        "Total Espresso",        "mdi:coffee"),
-    (["d701_tot_bev_bw"],                  "total_milk_drinks",     "Total Coffee + Milk Beverages", "mdi:cup"),
-    (["d703_tot_bev_w"],                   "total_water",           "Total Milk-Only Beverages", "mdi:cup-outline"),
-    (["d705_tot_id1_espr"],                "total_espresso_alt",    "Total Espresso Alt",    "mdi:coffee"),
-    (["d706_tot_id2_coffee"],              "total_coffee",          "Total Coffee",          "mdi:coffee"),
-    (["d707_tot_id3_long"],                "total_long_coffee",     "Total Long Coffee",     "mdi:coffee"),
-    (["d708_tot_id5_doppio_p"],            "total_doppio",          "Total Doppio+",         "mdi:coffee"),
-    (["d709_id6_americano"],               "total_americano",       "Total Americano",       "mdi:coffee"),
-    (["d710_tot_id7_capp"],                "total_cappuccino",      "Total Cappuccino",      "mdi:coffee"),
-    (["d711_id8_lattmacc"],                "total_latte_macchiato", "Total Latte Macchiato", "mdi:coffee"),
-    (["d712_id9_cafflatt"],                "total_caffelatte",      "Total Caffe Latte",     "mdi:coffee"),
-    (["d713_id10_flatwhite"],              "total_flat_white",      "Total Flat White",      "mdi:coffee"),
-    (["d714_id11_esprmacc"],               "total_espresso_macchiato", "Total Espresso Macchiato", "mdi:coffee"),
-    (["d715_id12_hotmilk"],                "total_hot_milk",        "Total Hot Milk",        "mdi:cup"),
-    (["d716_id13_cappdoppio_p"],           "total_cappuccino_doppio", "Total Cappuccino Doppio+", "mdi:coffee"),
-    (["d717_id15_caprev"],                 "total_cappuccino_reverse", "Total Cappuccino Reverse", "mdi:coffee"),
-    (["d718_id16_hotwater"],               "total_hot_water",       "Total Hot Water",       "mdi:water"),
-    (["d719_id22_tea"],                    "total_tea",             "Total Tea",             "mdi:tea"),
-    (["d720_tot_id23_coffee_pot"],         "total_coffee_pot",      "Total Coffee Pot",      "mdi:coffee-maker"),
+    (
+        ["d700_tot_bev_b", "d701_tot_bev_b"],
+        "total_beverages",
+        "Total Black Beverages",
+        "mdi:counter",
+    ),
+    (
+        ["d702_tot_bev_other"],
+        "total_other_beverages",
+        "Total Other Beverages",
+        "mdi:counter",
+    ),
+    (["d704_tot_bev_espressi"], "total_espresso", "Total Espresso", "mdi:coffee"),
+    (
+        ["d701_tot_bev_bw"],
+        "total_milk_drinks",
+        "Total Coffee + Milk Beverages",
+        "mdi:cup",
+    ),
+    (["d703_tot_bev_w"], "total_water", "Total Milk-Only Beverages", "mdi:cup-outline"),
+    (["d705_tot_id1_espr"], "total_espresso_alt", "Total Espresso Alt", "mdi:coffee"),
+    (["d706_tot_id2_coffee"], "total_coffee", "Total Coffee", "mdi:coffee"),
+    (["d707_tot_id3_long"], "total_long_coffee", "Total Long Coffee", "mdi:coffee"),
+    (["d708_tot_id5_doppio_p"], "total_doppio", "Total Doppio+", "mdi:coffee"),
+    (["d709_id6_americano"], "total_americano", "Total Americano", "mdi:coffee"),
+    (["d710_tot_id7_capp"], "total_cappuccino", "Total Cappuccino", "mdi:coffee"),
+    (
+        ["d711_id8_lattmacc"],
+        "total_latte_macchiato",
+        "Total Latte Macchiato",
+        "mdi:coffee",
+    ),
+    (["d712_id9_cafflatt"], "total_caffelatte", "Total Caffe Latte", "mdi:coffee"),
+    (["d713_id10_flatwhite"], "total_flat_white", "Total Flat White", "mdi:coffee"),
+    (
+        ["d714_id11_esprmacc"],
+        "total_espresso_macchiato",
+        "Total Espresso Macchiato",
+        "mdi:coffee",
+    ),
+    (["d715_id12_hotmilk"], "total_hot_milk", "Total Hot Milk", "mdi:cup"),
+    (
+        ["d716_id13_cappdoppio_p"],
+        "total_cappuccino_doppio",
+        "Total Cappuccino Doppio+",
+        "mdi:coffee",
+    ),
+    (
+        ["d717_id15_caprev"],
+        "total_cappuccino_reverse",
+        "Total Cappuccino Reverse",
+        "mdi:coffee",
+    ),
+    (["d718_id16_hotwater"], "total_hot_water", "Total Hot Water", "mdi:water"),
+    (["d719_id22_tea"], "total_tea", "Total Tea", "mdi:tea"),
+    (
+        ["d720_tot_id23_coffee_pot"],
+        "total_coffee_pot",
+        "Total Coffee Pot",
+        "mdi:coffee-maker",
+    ),
     # ids 24/25/26 have buttons in BEVERAGES and counters on the machine, but were
     # never exposed - every other id from 1 to 27 was. Confirmed against a live
     # PrimaDonna Soul, which publishes all three (id26 is the machine's name for
     # the Mug to Go beverage, 0x1a).
-    (["d727_id24_cortado"],                "total_cortado",         "Total Cortado",         "mdi:coffee"),
-    (["d728_id25_long_black"],             "total_long_black",      "Total Long Black",      "mdi:coffee"),
-    (["d729_id26_travel_mug"],             "total_mug_to_go",       "Total Mug to Go",       "mdi:coffee-to-go"),
-    (["d730_tot_id27_brew_over_ice"],      "total_brew_over_ice",   "Total Brew Over Ice",   "mdi:coffee"),
+    (["d727_id24_cortado"], "total_cortado", "Total Cortado", "mdi:coffee"),
+    (["d728_id25_long_black"], "total_long_black", "Total Long Black", "mdi:coffee"),
+    (
+        ["d729_id26_travel_mug"],
+        "total_mug_to_go",
+        "Total Mug to Go",
+        "mdi:coffee-to-go",
+    ),
+    (
+        ["d730_tot_id27_brew_over_ice"],
+        "total_brew_over_ice",
+        "Total Brew Over Ice",
+        "mdi:coffee",
+    ),
     # WARNING: the d-numbers below are NOT stable across models. On the reference
     # PrimaDonna Soul these six numbers carry entirely different datapoints -
     # d731_pregr_coff_cnt, d732_taste_b_bw, d735_b_water_qty,
     # d736_bw_coff_water_qty, d737_bw_milk_time_qty, d738_espressi_water_qty.
     # Matching is by EXACT full name, which is the only reason none of them are
     # picked up and mislabelled. Never relax this to a prefix or a number.
-    (["d731_tot_mug_hot"],                 "total_mug_hot",         "Total Mug Hot",         "mdi:coffee-to-go"),
-    (["d732_tot_mug_cold"],                "total_mug_cold",        "Total Mug Cold",        "mdi:coffee-to-go"),
-    (["d735_iced_bev"],                    "total_iced_bev",        "Total Iced Beverages",  "mdi:snowflake"),
-    (["d736_mug_bev"],                     "total_mug_bev",         "Total Mug Beverages",   "mdi:coffee-to-go"),
-    (["d737_mug_iced_bev"],                "total_mug_iced_bev",    "Total Mug Iced Beverages", "mdi:snowflake"),
-    (["d738_cold_brew_bev"],               "total_cold_brew_bev",   "Total Cold Brew Beverages", "mdi:snowflake"),
-    (["d551_cnt_coffee_fondi"],            "grounds_counter",       "Grounds Counter",       "mdi:dots-grid"),
-    (["d552_cnt_calc_tot"],                "total_descales",        "Total Descales",        "mdi:water-pump"),
-    (["d553_water_tot_qty"],               "water_total_quantity",  "Water Total Quantity",  "mdi:water"),
-    (["d554_cnt_filter_tot"],              "total_filters_used",    "Total Filters Used",    "mdi:filter"),
-    (["d555_water_filter_qty"],            "water_filter_quantity", "Water Filter Quantity", "mdi:water-check"),
-    (["d825_descale_status"],              "descale_status",        "Descale Status",        "mdi:water-pump"),
-    (["d556_water_hardness"],              "water_hardness",        "Water Hardness",        "mdi:water-percent"),
+    (["d731_tot_mug_hot"], "total_mug_hot", "Total Mug Hot", "mdi:coffee-to-go"),
+    (["d732_tot_mug_cold"], "total_mug_cold", "Total Mug Cold", "mdi:coffee-to-go"),
+    (["d735_iced_bev"], "total_iced_bev", "Total Iced Beverages", "mdi:snowflake"),
+    (["d736_mug_bev"], "total_mug_bev", "Total Mug Beverages", "mdi:coffee-to-go"),
+    (
+        ["d737_mug_iced_bev"],
+        "total_mug_iced_bev",
+        "Total Mug Iced Beverages",
+        "mdi:snowflake",
+    ),
+    (
+        ["d738_cold_brew_bev"],
+        "total_cold_brew_bev",
+        "Total Cold Brew Beverages",
+        "mdi:snowflake",
+    ),
+    (["d551_cnt_coffee_fondi"], "grounds_counter", "Grounds Counter", "mdi:dots-grid"),
+    (["d552_cnt_calc_tot"], "total_descales", "Total Descales", "mdi:water-pump"),
+    (
+        ["d553_water_tot_qty"],
+        "water_total_quantity",
+        "Water Total Quantity",
+        "mdi:water",
+    ),
+    (["d554_cnt_filter_tot"], "total_filters_used", "Total Filters Used", "mdi:filter"),
+    (
+        ["d555_water_filter_qty"],
+        "water_filter_quantity",
+        "Water Filter Quantity",
+        "mdi:water-check",
+    ),
+    (["d825_descale_status"], "descale_status", "Descale Status", "mdi:water-pump"),
+    (["d556_water_hardness"], "water_hardness", "Water Hardness", "mdi:water-percent"),
 ]
 
 # Counters that carry a physical quantity instead of a plain count.

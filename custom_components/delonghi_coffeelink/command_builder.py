@@ -1,10 +1,11 @@
 """Binary command builder for DeLonghi Coffee Link (Ayla transport)."""
+
 from __future__ import annotations
 
 import base64
 import binascii
-import time
 from collections.abc import Iterable
+import time
 
 from .const import (
     ACTIVE_PROFILE_PROPERTY,
@@ -68,9 +69,19 @@ def build_beverage_command(
     """
     if timestamp is None:
         timestamp = int(time.time())
-    header = bytes(
-        [CMD_PREFIX, CMD_LENGTH, CMD_FAMILY_BREW[0], CMD_FAMILY_BREW[1], beverage_id, action]
-    ) + params
+    header = (
+        bytes(
+            [
+                CMD_PREFIX,
+                CMD_LENGTH,
+                CMD_FAMILY_BREW[0],
+                CMD_FAMILY_BREW[1],
+                beverage_id,
+                action,
+            ]
+        )
+        + params
+    )
     if len(header) != 12:
         raise ValueError(f"Header must be 12 bytes, got {len(header)}")
     crc = crc16_aug_ccitt(header)
@@ -130,6 +141,7 @@ def deserialize_learned_frames(
     data: dict | None,
 ) -> tuple[dict[int, str], dict[int, str], str | None]:
     """Inverse of :func:`serialize_learned_frames`; tolerant of missing/odd data."""
+
     def _section(name: str) -> dict[int, str]:
         out: dict[int, str] = {}
         section = (data or {}).get(name) or {}
@@ -140,7 +152,7 @@ def deserialize_learned_frames(
                 continue
             try:
                 out[int(key, 16)] = frame
-            except (ValueError, TypeError):
+            except ValueError, TypeError:
                 continue
         return out
 
@@ -170,7 +182,7 @@ def _dumpable_blob(value: object) -> bytes | None:
     clean = "".join(value.split())
     try:
         raw = base64.b64decode(clean[: len(clean) // 4 * 4], validate=True)
-    except (ValueError, binascii.Error):
+    except ValueError, binascii.Error:
         return None
     if len(raw) < 4 or raw[0] != CMD_RESPONSE_PREFIX:
         return None
@@ -225,8 +237,10 @@ def recipe_dump_lines(props: dict) -> list[str]:
             continue
         if isinstance(value, str) and value.strip():
             try:
-                rendered = base64.b64decode("".join(value.split()), validate=True).hex(" ")
-            except (ValueError, binascii.Error):
+                rendered = base64.b64decode("".join(value.split()), validate=True).hex(
+                    " "
+                )
+            except ValueError, binascii.Error:
                 rendered = value
         else:
             rendered = repr(value)
@@ -259,7 +273,9 @@ def encode_command(command_bytes: bytes) -> str:
     return base64.b64encode(command_bytes).decode("ascii")
 
 
-def build_and_encode(beverage_id: int, action: int, params: bytes = DEFAULT_RECIPE_PARAMS) -> str:
+def build_and_encode(
+    beverage_id: int, action: int, params: bytes = DEFAULT_RECIPE_PARAMS
+) -> str:
     """Shortcut: build command + base64 encode for Ayla."""
     return encode_command(build_beverage_command(beverage_id, action, params))
 
@@ -277,7 +293,9 @@ def build_power_command(
     """
     if timestamp is None:
         timestamp = int(time.time())
-    header = bytes([CMD_PREFIX, 0x07, CMD_FAMILY_POWER[0], CMD_FAMILY_POWER[1]]) + params
+    header = (
+        bytes([CMD_PREFIX, 0x07, CMD_FAMILY_POWER[0], CMD_FAMILY_POWER[1]]) + params
+    )
     if len(header) != 6:
         raise ValueError(f"Power header must be 6 bytes, got {len(header)}")
     crc = crc16_aug_ccitt(header)
@@ -439,7 +457,7 @@ def parse_profile_response(value: str | bytes | None) -> dict | None:
     elif isinstance(value, str):
         try:
             raw = base64.b64decode("".join(value.split()), validate=True)
-        except (ValueError, binascii.Error):
+        except ValueError, binascii.Error:
             return None
     else:
         return None
@@ -470,7 +488,7 @@ def device_signature_from_frame(frame_b64: str | None) -> bytes | None:
         return None
     try:
         raw = base64.b64decode(frame_b64.strip(), validate=True)
-    except (binascii.Error, ValueError, AttributeError):
+    except binascii.Error, ValueError, AttributeError:
         return None
     if len(raw) < 2:
         return None
@@ -512,7 +530,9 @@ def app_id_from_signature(signature: bytes | None) -> int | None:
     return int.from_bytes(signature, "big", signed=True)
 
 
-def learnable_beverage_id(decoded: dict, known_ids: Iterable[int] | None = None) -> int | None:
+def learnable_beverage_id(
+    decoded: dict, known_ids: Iterable[int] | None = None
+) -> int | None:
     """Beverage id to learn from a captured app frame, or ``None`` to skip it.
 
     A frame is worth learning when it is a beverage command whose CRC checks out
@@ -541,7 +561,7 @@ def learnable_beverage_id(decoded: dict, known_ids: Iterable[int] | None = None)
         return None
     try:
         bev_id = int(decoded.get("beverage_id", ""), 16)
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return None
     if bev_id in _BEV_NAMES:
         return bev_id
@@ -556,10 +576,9 @@ def is_wake_power_frame(decoded: dict) -> bool:
     those must never be learned as the wake frame or they would overwrite
     the learned power-on frame.
     """
-    return (
-        decoded.get("type") == "power"
-        and decoded.get("params") == POWER_WAKE_PARAMS.hex(" ")
-    )
+    return decoded.get("type") == "power" and decoded.get(
+        "params"
+    ) == POWER_WAKE_PARAMS.hex(" ")
 
 
 # ---------------------------------------------------------------------------
@@ -588,7 +607,7 @@ def decode_command(value_b64: str) -> dict:
     out: dict = {"raw_b64": value_b64}
     try:
         raw = base64.b64decode(value_b64, validate=True)
-    except (ValueError, binascii.Error):
+    except ValueError, binascii.Error:
         out["error"] = "not valid base64"
         return out
 
@@ -615,8 +634,8 @@ def decode_command(value_b64: str) -> dict:
             return out
         crc_bytes = raw[frame_len - 2 : frame_len]
         out["crc"] = crc_bytes.hex(" ")
-        out["crc_valid"] = (
-            crc16_aug_ccitt(raw[0 : frame_len - 2]) == int.from_bytes(crc_bytes, "big")
+        out["crc_valid"] = crc16_aug_ccitt(raw[0 : frame_len - 2]) == int.from_bytes(
+            crc_bytes, "big"
         )
         # Soul (DL-millcore) frames are a fixed 14-byte shape (length byte 0x0d,
         # 6 recipe bytes); every learn-and-replay model sends a variable-length
@@ -663,8 +682,8 @@ def decode_command(value_b64: str) -> dict:
         out["type"] = "machine_response"
         if family == CMD_FAMILY_PROFILE and len(raw) >= 8:
             out["crc"] = raw[6:8].hex(" ")
-            out["crc_valid"] = (
-                crc16_aug_ccitt(raw[0:6]) == int.from_bytes(raw[6:8], "big")
+            out["crc_valid"] = crc16_aug_ccitt(raw[0:6]) == int.from_bytes(
+                raw[6:8], "big"
             )
             parsed = parse_profile_response(raw)
             if parsed is not None:
@@ -688,7 +707,7 @@ def builder_structural_b64(decoded: dict) -> str | None:
             return None
         try:
             bev_id = int(decoded["beverage_id"], 16)
-        except (KeyError, ValueError):
+        except KeyError, ValueError:
             return None
         cmd = build_beverage_command(bev_id, decoded.get("action", 0x01))
         return base64.b64encode(cmd[0:14]).decode("ascii")
@@ -697,7 +716,7 @@ def builder_structural_b64(decoded: dict) -> str | None:
     if kind == "profile":
         try:
             cmd = build_profile_command(decoded["profile"])
-        except (KeyError, ValueError, TypeError):
+        except KeyError, ValueError, TypeError:
             return None
         return base64.b64encode(cmd[0:7]).decode("ascii")
     return None

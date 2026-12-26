@@ -22,6 +22,7 @@ Matthieu Guerquin-Kern (https://framagit.org/mattgk/dlghiot).
 All helpers are pure and never raise - a malformed blob returns
 ``{"error": ...}`` so the poll loop is never at risk.
 """
+
 from __future__ import annotations
 
 import base64
@@ -76,10 +77,7 @@ def _parse_monitor_contents(contents: bytes) -> dict[str, int]:
     if len(contents) >= 13:
         fields["switches"] = contents[1] | (contents[2] << 8)
         fields["alarms"] = (
-            contents[3]
-            | (contents[4] << 8)
-            | (contents[8] << 16)
-            | (contents[9] << 24)
+            contents[3] | (contents[4] << 8) | (contents[8] << 16) | (contents[9] << 24)
         )
     return fields
 

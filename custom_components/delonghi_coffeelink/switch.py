@@ -8,9 +8,9 @@ Machine Status on its own; see ``power.py`` for how the two are reconciled.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 import logging
 import time
-from collections.abc import Awaitable, Callable
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity

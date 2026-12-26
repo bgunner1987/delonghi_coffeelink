@@ -1,9 +1,11 @@
 """DeLonghi Coffee Link integration (PrimaDonna Soul et autres modeles Ayla-based)."""
+
 from __future__ import annotations
 
 import logging
 
 import voluptuous as vol
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     ATTR_AREA_ID,
@@ -15,9 +17,11 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
-from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import (
+    config_validation as cv,
+    device_registry as dr,
+    entity_registry as er,
+)
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .ayla_client import AuthError, CloudError, DelonghiAylaClient
@@ -63,7 +67,13 @@ BEVERAGE_KEYS = [b[1] for b in BEVERAGES]
 # handler ran, on a target its own UI offered.
 _TARGET_SCHEMA = {
     vol.Optional(key): vol.All(cv.ensure_list, [cv.string])
-    for key in (ATTR_DEVICE_ID, ATTR_ENTITY_ID, ATTR_AREA_ID, ATTR_FLOOR_ID, ATTR_LABEL_ID)
+    for key in (
+        ATTR_DEVICE_ID,
+        ATTR_ENTITY_ID,
+        ATTR_AREA_ID,
+        ATTR_FLOOR_ID,
+        ATTR_LABEL_ID,
+    )
 }
 
 SERVICE_START_SCHEMA = vol.Schema(
@@ -224,7 +234,13 @@ def _named_devices(hass: HomeAssistant, call: ServiceCall) -> set[str] | None:
     data = call.data
     if not any(
         data.get(key)
-        for key in (ATTR_DEVICE_ID, ATTR_ENTITY_ID, ATTR_AREA_ID, ATTR_FLOOR_ID, ATTR_LABEL_ID)
+        for key in (
+            ATTR_DEVICE_ID,
+            ATTR_ENTITY_ID,
+            ATTR_AREA_ID,
+            ATTR_FLOOR_ID,
+            ATTR_LABEL_ID,
+        )
     ):
         return None
 
@@ -253,7 +269,9 @@ def _named_devices(hass: HomeAssistant, call: ServiceCall) -> set[str] | None:
     return devices
 
 
-def _resolve_targets(hass: HomeAssistant, call: ServiceCall) -> list[DelonghiCoordinator]:
+def _resolve_targets(
+    hass: HomeAssistant, call: ServiceCall
+) -> list[DelonghiCoordinator]:
     """Which machines this call is for.
 
     Devices are matched on the DSN, which is what every platform already uses as
