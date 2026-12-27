@@ -13,6 +13,7 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import (
     area_registry as ar,
     device_registry as dr,
+    entity_registry as er,
     floor_registry as fr,
     label_registry as lr,
 )
@@ -182,6 +183,60 @@ async def test_wrong_targets_are_named(
             await _call(hass, "start_beverage", {"beverage": "espresso", **target})
         assert err.value.translation_key == key, target
     assert cloud.commands(SOUL) == cloud.commands(ELETTA) == []
+
+
+async def test_which_machine_a_disabled_entity_or_all_means(
+    hass: HomeAssistant,
+    cloud: FakeCloud,
+    entity_registry: er.EntityRegistry,
+    machines: dict[str, str],
+) -> None:
+    """A disabled entity still names its machine; "all" never means every machine."""
+    disabled = "button.eletta_dump_recipe_datapoints"
+    entry = entity_registry.async_get(disabled)
+    assert entry is not None
+    assert entry.disabled
+    await _call(hass, "stop_beverage", {"beverage": "coffee", "entity_id": disabled})
+    assert (len(cloud.commands(SOUL)), len(cloud.commands(ELETTA))) == (0, 1)
+
+    for target in ("all", "none"):
+        with pytest.raises(ServiceValidationError) as err:
+            await _call(
+                hass, "start_beverage", {"beverage": "coffee", "entity_id": target}
+            )
+        assert err.value.translation_key == "target_matched_no_machine"
+    assert (len(cloud.commands(SOUL)), len(cloud.commands(ELETTA))) == (0, 1)
+
+
+async def test_the_same_machine_on_two_accounts_brews_once(
+    hass: HomeAssistant,
+    cloud: FakeCloud,
+    area_registry: ar.AreaRegistry,
+    device_registry: dr.DeviceRegistry,
+    setup,
+) -> None:
+    """Two members of a household, one machine: whatever is named, it is one cup."""
+    first = await setup()
+    second = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="other@example.com",
+        data={**first.data, "email": "other@example.com"},
+    )
+    second.add_to_hass(hass)
+    await hass.config_entries.async_setup(second.entry_id)
+    await hass.async_block_till_done()
+    area = area_registry.async_create("Kitchen")
+    for device in list(device_registry.devices):
+        device_registry.async_update_device(device.id, area_id=area.id)
+
+    for target in ({}, {"area_id": area.id}):
+        await _call(hass, "start_beverage", {"beverage": "espresso", **target})
+    assert len(cloud.commands(SOUL)) == 2
+
+    # One account unloaded: the machine is still reachable through the other.
+    assert await hass.config_entries.async_unload(first.entry_id)
+    await _call(hass, "start_beverage", {"beverage": "espresso", "area_id": area.id})
+    assert len(cloud.commands(SOUL)) == 3
 
 
 async def test_an_excluded_target_is_refused_not_ignored(
