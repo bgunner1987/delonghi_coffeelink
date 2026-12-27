@@ -10,6 +10,12 @@ from freezegun.api import FrozenDateTimeFactory
 import pytest
 from pytest_homeassistant.common import async_fire_time_changed
 
+from custom_components.delonghi_coffeelink.binary_sensor import (
+    DelonghiDecalcificationBinarySensor,
+    DelonghiFilterBinarySensor,
+    DelonghiWasteContainerBinarySensor,
+    DelonghiWaterTankBinarySensor,
+)
 from custom_components.delonghi_coffeelink.const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
@@ -255,7 +261,7 @@ async def test_alarms_without_a_readable_monitor_are_unavailable(
 ) -> None:
     """No alarm bits is not the same as no alarm."""
     two_machines.properties[ELETTA]["d302_monitor_machine"]["value"] = None
-    await setup()
+    entry = await setup()
     for key in (
         "water_tank_empty",
         "waste_container_full",
@@ -263,6 +269,28 @@ async def test_alarms_without_a_readable_monitor_are_unavailable(
         "filter_change_needed",
     ):
         assert _state(hass, f"binary_sensor.eletta_{key}").state == "unavailable"
+    # Nor would the entities claim anything if they were asked regardless.
+    coord = entry.runtime_data.coordinators[1]
+    for entity in (
+        DelonghiWaterTankBinarySensor(coord),
+        DelonghiWasteContainerBinarySensor(coord),
+        DelonghiDecalcificationBinarySensor(coord),
+        DelonghiFilterBinarySensor(coord),
+    ):
+        assert entity.is_on is None
+        assert entity.extra_state_attributes == {}
+
+
+async def test_only_what_a_machine_publishes_becomes_a_sensor(
+    hass: HomeAssistant, cloud: FakeCloud, setup
+) -> None:
+    """A counter the model does not have would stay unknown for ever."""
+    del cloud.properties[SOUL]["software_version"]
+    del cloud.properties[SOUL]["d700_tot_bev_b"]
+    await setup()
+    assert hass.states.get("sensor.soul_software_version") is None
+    assert hass.states.get("sensor.soul_total_black_beverages") is None
+    assert _state(hass, "sensor.soul_total_tea").state != "unknown"
 
 
 @pytest.mark.parametrize(

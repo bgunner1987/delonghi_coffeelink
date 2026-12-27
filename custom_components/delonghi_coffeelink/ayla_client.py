@@ -256,9 +256,7 @@ class DelonghiAylaClient:
                     continue
                 raise last_error from err
 
-        if last_error:
-            raise last_error
-        raise CloudError(f"{op or method} failed after retries")
+        raise last_error or CloudError(f"{op or method} failed after retries")
 
     async def _post(
         self, url: str, op: str, headers: dict[str, str] | None = None, **body: Any
