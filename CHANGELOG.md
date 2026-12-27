@@ -35,8 +35,8 @@ be set up again. The commands sent to the machine are byte for byte the same.
 ### Added
 - Home Assistant asks for the new password when the cloud refuses the stored one,
   and password and region can be changed with *Reconfigure*.
-- Machines added to the account appear by themselves; machines missing from it for
-  an hour are removed. A machine no longer on the account can also be deleted by hand.
+- Machines added to the account appear by themselves. A machine no longer on the
+  account can be deleted on its device page; it is never removed automatically.
 - A repair issue for machines that ignore commands until they have been taught from
   the app.
 - Downloadable diagnostics without personal data.

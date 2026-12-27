@@ -201,8 +201,9 @@ be connected to your Wi-Fi and show up in the app. Then go to *Settings > Device
 | Region | Where the account was created: *Europe* (default) or *North America* (US, Canada). A wrong region signs in fine but reports "No De'Longhi machine found" - try the other one |
 
 All machines of the account are added. A machine you add to the account later
-appears by itself, and one that has been missing from the account for an hour is
-removed together with its entities. There are no further options.
+appears by itself. One that is missing from the account is not removed, because that
+can also be a fault of the cloud: open its device page and choose **Delete** once it
+is really gone. There are no further options.
 
 To change the password or the region, open the three-dot menu of the entry and
 choose **Reconfigure**. If the cloud refuses the stored password, Home Assistant

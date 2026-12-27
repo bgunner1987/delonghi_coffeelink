@@ -15,7 +15,6 @@ from custom_components.delonghi_coffeelink.const import (
     CONF_PASSWORD,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
-    MACHINE_REMOVAL_DELAY,
     PROJECT_URL,
 )
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
@@ -212,51 +211,43 @@ async def test_a_new_machine_appears_by_itself(
     )
 
 
-async def test_a_machine_off_the_account_is_removed_after_an_hour(
+@pytest.mark.parametrize("listed", [0, 1])
+async def test_a_machine_off_the_list_is_never_removed_by_itself(
     hass: HomeAssistant,
     cloud: FakeCloud,
     device_registry: dr.DeviceRegistry,
+    entity_registry: er.EntityRegistry,
     freezer: FrozenDateTimeFactory,
     setup,
+    listed: int,
 ) -> None:
-    """One incomplete answer must not cost a device, a lasting one must."""
+    """An empty or partial list, even for days, must not cost names and entities."""
     cloud.add_eletta()
     entry = await setup()
+    device = device_registry.async_get_device_by_identifier(
+        (DOMAIN, ELETTA), entry.entry_id
+    )
+    assert device is not None
+    device_registry.async_update_device(device.id, name_by_user="Kitchen")
+    entities = set(entity_registry.entities)
 
-    def _eletta() -> dr.DeviceEntry | None:
-        return device_registry.async_get_device_by_identifier(
-            (DOMAIN, ELETTA), entry.entry_id
-        )
+    everything, cloud.devices = cloud.devices, cloud.devices[:listed]
+    for _ in range(3):
+        await _poll(hass, freezer, 86400)
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await _poll(hass, freezer, 86400)
 
-    eletta = cloud.devices.pop()
+    cloud.devices = everything
     await _poll(hass, freezer)
-    await _poll(hass, freezer)
-    assert _eletta() is not None
-
-    # Back on the list: the clock starts again.
-    cloud.devices.append(eletta)
-    await _poll(hass, freezer, MACHINE_REMOVAL_DELAY)
-    cloud.devices.pop()
-    await _poll(hass, freezer)
-    assert _eletta() is not None
-
-    # An empty list never counts as "gone".
-    soul, cloud.devices = cloud.devices, []
-    await _poll(hass, freezer, MACHINE_REMOVAL_DELAY)
-    assert _eletta() is not None
-
-    cloud.devices = soul
-    await _poll(hass, freezer)
-    assert _eletta() is None
-    assert hass.states.get("switch.eletta_power") is None
-    assert hass.states.get("switch.soul_power").state == "off"
-    assert len(entry.runtime_data.coordinators) == 1
-
-    # A machine that is gone is not polled any more.
-    cloud.requests.clear()
-    await _poll(hass, freezer)
-    assert any(SOUL in request for request in cloud.requests)
-    assert not any(ELETTA in request for request in cloud.requests)
+    if not listed:  # the setup is waiting for its next attempt
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert set(entity_registry.entities) == entities
+    found = device_registry.async_get(device.id)
+    assert found is not None
+    assert found.name_by_user == "Kitchen"
+    assert hass.states.get("switch.eletta_power").state == "on"
 
 
 async def test_only_a_machine_off_the_account_can_be_deleted_by_hand(
@@ -284,10 +275,23 @@ async def test_only_a_machine_off_the_account_can_be_deleted_by_hand(
         return (await client.receive_json())["success"]
 
     assert not await _delete()
-    cloud.devices.pop()
+    eletta = cloud.devices.pop()
     await _poll(hass, freezer)
     assert await _delete()
     assert device_registry.async_get(device.id) is None
+    assert hass.states.get("switch.eletta_power") is None
+
+    # It is not polled any more, and it is not a target either.
+    cloud.requests.clear()
+    await _poll(hass, freezer)
+    assert any(SOUL in request for request in cloud.requests)
+    assert not any(ELETTA in request for request in cloud.requests)
+    assert len(entry.runtime_data.coordinators) == 1
+
+    # Registered again later, it is a new machine.
+    cloud.devices.append(eletta)
+    await _poll(hass, freezer)
+    assert hass.states.get("switch.eletta_power").state == "on"
 
 
 async def test_a_refused_password_while_running_leads_to_reauth(

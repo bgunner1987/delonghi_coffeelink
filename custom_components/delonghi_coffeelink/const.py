@@ -238,10 +238,6 @@ MONITOR_MAX_AGE = 6 * DEFAULT_SCAN_INTERVAL  # seconds
 # between any two perfectly regular publishes. Three missed ones are silence.
 MONITOR_MAX_AGE_UNPROMPTED = 900  # seconds
 
-# How long a machine has to be off the account's own machine list before it is
-# removed from Home Assistant. One incomplete answer must not cost a device.
-MACHINE_REMOVAL_DELAY = 3600  # seconds
-
 # How long the cloud's connection_status is trusted enough to REFUSE a command.
 # The status only refreshes on a successful poll, so a cloud outage or a broken
 # poll loop freezes it: past this age the preflight fails open rather than

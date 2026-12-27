@@ -1,20 +1,19 @@
 """One De'Longhi account at runtime: its cloud client and its machines.
 
 Every poll already lists all machines of the account, so machines that are added
-to or removed from it are noticed here without a single extra request.
+to it are noticed here without a single extra request.
 """
 
 from collections.abc import Callable
 import logging
-import time
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import device_registry as dr, issue_registry as ir
 
 from .ayla_client import AylaDevice, DelonghiAylaClient
-from .const import DOMAIN, MACHINE_REMOVAL_DELAY
-from .coordinator import DelonghiCoordinator
+from .const import DOMAIN
+from .coordinator import DelonghiCoordinator, learn_issue_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -41,7 +40,6 @@ class DelonghiAccount:
         self._hass = hass
         self._entry = entry
         self._listed: set[str] = set()
-        self._missing_since: dict[str, float] = {}
         # Machines that appeared at runtime and have not answered a poll yet.
         self._pending: dict[str, DelonghiCoordinator] = {}
         self._joining: set[str] = set()
@@ -63,13 +61,15 @@ class DelonghiAccount:
 
     @callback
     def async_machines_listed(self, devices: list[AylaDevice]) -> None:
-        """Compare the account's machine list with what is set up here."""
+        """Set up machines that are new on the account's list.
+
+        A machine missing from the list is left alone, however long it is gone.
+        An incomplete answer of the cloud, another region or a machine being
+        paired anew looks just like one that was given away, and removing it
+        would cost the user its entities, names and automations. Deleting it by
+        hand is allowed instead (see async_remove_config_entry_device).
+        """
         self._listed = {device.dsn for device in devices}
-        # An empty list is what a cloud hiccup or the wrong region looks like,
-        # so it is never taken as "every machine is gone".
-        if not self._listed:
-            return
-        self._remove_gone_machines()
         known = {coord.device.dsn for coord in self.coordinators}
         for device in devices:
             if device.dsn and device.dsn not in known | self._joining:
@@ -102,27 +102,17 @@ class DelonghiAccount:
         finally:
             self._joining.discard(device.dsn)
 
-    @callback
-    def _remove_gone_machines(self) -> None:
-        """Remove machines that have been off the account's list for long enough."""
-        registry = dr.async_get(self._hass)
-        now = time.monotonic()
-        gone: dict[str, float] = {}
-        for device in dr.async_entries_for_config_entry(registry, self._entry.entry_id):
-            dsns = machine_dsns(device)
-            if not dsns or dsns & self._listed:
-                continue
-            since = self._missing_since.get(device.id, now)
-            if now - since < MACHINE_REMOVAL_DELAY:
-                gone[device.id] = since
-                continue
-            _LOGGER.info(
-                "Removing %s: it is no longer listed on the account", device.name
-            )
-            for coord in [c for c in self.coordinators if c.device.dsn in dsns]:
+    async def async_forget(self, dsns: set[str]) -> None:
+        """Let go of machines whose device the user deletes.
+
+        A machine that returns to the account later then counts as a new one
+        and gets its entities back.
+        """
+        gone = [coord for coord in self.coordinators if coord.device.dsn in dsns]
+        gone += [self._pending.pop(dsn) for dsn in dsns & self._pending.keys()]
+        for coord in gone:
+            if coord in self.coordinators:
                 self.coordinators.remove(coord)
-                self._entry.async_create_background_task(
-                    self._hass, coord.async_shutdown(), f"{DOMAIN} remove machine"
-                )
-            registry.async_remove_device(device.id)
-        self._missing_since = gone
+            await coord.async_shutdown()
+        for dsn in dsns:
+            ir.async_delete_issue(self._hass, DOMAIN, learn_issue_id(dsn))

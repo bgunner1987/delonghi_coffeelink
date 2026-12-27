@@ -108,6 +108,11 @@ async def async_remove_config_entry_device(
     hass: HomeAssistant, entry: DelonghiConfigEntry, device: dr.AnyDeviceEntry
 ) -> bool:
     """Allow deleting a machine by hand once the account no longer lists it."""
-    return entry.state is ConfigEntryState.LOADED and not any(
-        entry.runtime_data.async_is_listed(dsn) for dsn in machine_dsns(device)
-    )
+    if entry.state is not ConfigEntryState.LOADED:
+        return False
+    account = entry.runtime_data
+    dsns = machine_dsns(device)
+    if any(account.async_is_listed(dsn) for dsn in dsns):
+        return False
+    await account.async_forget(dsns)
+    return True

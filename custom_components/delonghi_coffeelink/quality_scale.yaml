@@ -95,7 +95,12 @@ rules:
     comment: >-
       A machine that ignores every command until its signature has been learned
       from the official app is reported as a repair issue.
-  stale-devices: done
+  stale-devices:
+    status: done
+    comment: >-
+      A machine missing from the list can also be a cloud hiccup, another region
+      or a new pairing, so it is not removed automatically. The user can delete
+      it on the device page (async_remove_config_entry_device).
 
   # Platinum
   async-dependency:
