@@ -782,6 +782,231 @@ def test_the_last_power_request_during_a_connect_wins(monkeypatch):
     asyncio.run(_run())
 
 
+def test_the_connect_waits_until_the_machine_has_taken_the_session(monkeypatch):
+    """Cloud errors and a slow machine are waited out, with a growing pause."""
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+    pauses: list[float] = []
+    clock = [1000.0]
+
+    async def _sleep(delay: float) -> None:
+        pauses.append(delay)
+        clock[0] += delay
+
+    class _Slow(_SessionClient):
+        """Answers the confirmation with: error, error, still free, taken."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.answers = [None, None, 0, 0, 0]
+
+        async def async_get_property_resilient(self, dsn, prop):
+            if self.post_calls and self.answers:
+                answer = self.answers.pop(0)
+                if answer is None:
+                    raise ac.CloudError("HTTP 503", http_status=503)
+                return {"value": answer}
+            return await super().async_get_property_resilient(dsn, prop)
+
+    monkeypatch.setattr(coordinator.asyncio, "sleep", _sleep)
+    monkeypatch.setattr(coordinator.time, "monotonic", lambda: clock[0])
+    client = _Slow()
+    coord = _session_coord(client)
+    asyncio.run(coord.async_send_wake())
+
+    assert len(client.writes) == 1
+    assert coord._session_confirmed is True
+    interval = const.CONNECT_CONFIRM_POLL_INTERVAL
+    assert pauses == [0, 2 * interval, 4 * interval, interval, interval, interval]
+
+
+def test_a_connect_nobody_confirms_is_given_up_in_time(monkeypatch):
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+    clock = [1000.0]
+
+    async def _sleep(delay: float) -> None:
+        clock[0] += delay
+
+    monkeypatch.setattr(coordinator.asyncio, "sleep", _sleep)
+    monkeypatch.setattr(coordinator.time, "monotonic", lambda: clock[0])
+    client = _SessionClient()
+    client.confirm_posts = False
+    coord = _session_coord(client)
+    with pytest.raises(_StubHomeAssistantError) as err:
+        asyncio.run(coord.async_send_wake())
+    assert err.value.translation_key == "cloud_session_failed"
+    assert client.writes == []
+    assert clock[0] == 1000.0 + const.CONNECT_CONFIRM_TIMEOUT
+
+
+def test_a_session_of_the_official_app_is_shared_and_given_back(monkeypatch):
+    """Ride along with the app while it is connected, never register its id."""
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        client = _SessionClient()
+        coord = _session_coord(client)
+        client.app_id = 777
+        coord.data = {const.APP_ID_PROPERTY: {"value": 777}}
+        await coord.async_send_wake()
+        assert client.post_calls == 0
+        assert base64.b64decode(client.writes[0][2])[-4:] == (777).to_bytes(4, "big")
+
+        # The app has gone: the next command uses our own id again.
+        coord._last_connect_at = 0
+        client.app_id = 0
+        coord.data = {const.APP_ID_PROPERTY: {"value": 0}}
+        await coord.async_send_wake()
+        assert client.post_calls == 1
+        assert client.app_id == DEFAULT_APP_ID
+
+        # A session taken over by the app in between is not treated as ours.
+        coord.data = {const.APP_ID_PROPERTY: {"value": 777}}
+        assert coord._session_is_fresh(777) is False
+        coord._integration_app_id = 777
+        await coord.async_shutdown()
+        assert coord._integration_app_id == DEFAULT_APP_ID
+
+    asyncio.run(_run())
+
+
+def test_a_command_after_a_failed_poll_asks_the_cloud_for_the_session(monkeypatch):
+    """Without polled data the session state is read directly."""
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        client = _SessionClient()
+        coord = _session_coord(client)
+        coord.data = None
+        await coord.async_send_wake()
+        assert client.post_calls == 1
+        assert len(client.writes) == 1
+
+    asyncio.run(_run())
+
+
+def test_an_unlearned_eletta_drink_is_sent_as_best_effort(caplog, monkeypatch):
+    """Said clearly in the log, because the machine will most likely ignore it."""
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+    client = _SessionClient()
+    coord = _session_coord(client)
+    asyncio.run(coord.async_send_beverage(0x10, const.ACTION_START))
+    assert len(client.writes) == 1
+    assert "No learned start frame for beverage 0x10" in caplog.text
+
+
+def test_a_learning_model_without_cloud_session_gets_best_effort_frames(caplog):
+    """No such model is known yet; model_profiles.py allows adding one."""
+
+    class _LearningProfile(type(_coord("DL-striker-cb").profile)):
+        uses_cloud_session = False
+
+    client = _RecordingClient()
+    coord = _coord("DL-striker-cb", client=client)
+    coord.profile = _LearningProfile()
+    asyncio.run(coord.async_send_wake())
+    asyncio.run(coord.async_send_standby())
+    asyncio.run(coord.async_send_profile(2))
+    assert [base64.b64decode(value)[2:5].hex() for _, _, value in client.writes] == [
+        "840f02", "840f01", "a9f002",
+    ]
+    assert caplog.text.count("No learned") == 3
+
+
+def test_a_profile_the_wire_cannot_carry_is_refused_on_an_eletta_too(monkeypatch):
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+    client = _SessionClient()
+    coord = _session_coord(client)
+    with pytest.raises(_StubHomeAssistantError) as err:
+        asyncio.run(coord.async_send_profile(999))
+    assert err.value.translation_key == "unknown_profile"
+    assert client.writes == []
+
+
+def _wake_frame(params: bytes = const.POWER_WAKE_PARAMS) -> str:
+    """A power frame as the app sends it to an Eletta: with the signature."""
+    frame = cb.build_power_command(params, timestamp=1_700_000_000)
+    return base64.b64encode(frame + COFFEE_SIGNATURE).decode()
+
+
+def test_the_wake_frame_of_the_app_is_learned_and_nothing_else_replaces_it():
+    coord = _coord("DL-striker-cb")
+    wake = _wake_frame()
+    coord._maybe_learn_frame(_decoded(wake))
+    assert coord.learned_wake_frame == wake
+    assert coord.own_cloud_app_id == COFFEE_APP_ID
+    assert coord._store.data["wake"] == wake
+
+    refresh = _wake_frame(const.POWER_SESSION_REFRESH_PARAMS)
+    coord._maybe_learn_frame(_decoded(refresh))
+    coord._maybe_learn_frame({"type": "power"})
+    assert coord.learned_wake_frame == wake
+
+
+@pytest.mark.parametrize("oem_model", ["DL-striker-cb", "DL-millcore"])
+def test_only_a_real_wake_frame_survives_a_restart(oem_model, caplog):
+    """Versions before the guard could store a session-refresh packet."""
+    good = _coord(oem_model)
+    good._store.data = {"start": {}, "stop": {}, "wake": _wake_frame()}
+    asyncio.run(good.async_load_learned())
+    assert good.learned_wake_frame == _wake_frame()
+
+    bad = _coord(oem_model)
+    refresh = _wake_frame(const.POWER_SESSION_REFRESH_PARAMS)
+    bad._store.data = {"start": {}, "stop": {}, "wake": refresh}
+    asyncio.run(bad.async_load_learned())
+    assert bad.learned_wake_frame is None
+    assert "Discarding persisted wake frame" in caplog.text
+
+
+def test_unreadable_storage_does_not_keep_the_machine_from_starting():
+    coord = _coord("DL-striker-cb")
+
+    async def _broken() -> dict:
+        raise OSError("disk")
+
+    coord._store.async_load = _broken
+    asyncio.run(coord.async_load_learned())
+    assert coord.learned_start_frames == {}
+
+
+def test_learning_the_same_signature_again_changes_nothing():
+    """The id of the fallback constant could in theory be the machine's own."""
+    coord = _coord("DL-striker-cb")
+    signature = DEFAULT_APP_ID.to_bytes(4, "big", signed=True)
+    frame = cb.build_power_command(const.POWER_WAKE_PARAMS, timestamp=1) + signature
+    coord._session_confirmed = True
+    coord._maybe_learn_frame(_decoded(base64.b64encode(frame).decode()))
+    assert coord.uses_device_cloud_app_id is True
+    assert coord._session_confirmed is True
+
+
+def test_no_diagnostic_step_can_break_a_poll(monkeypatch):
+    """The monitor, sniffer and session decoders only ever cost their own data."""
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("unexpected bytes")
+
+    monkeypatch.setattr(coordinator, "parse_monitor_b64", _boom)
+    monkeypatch.setattr(coordinator, "decode_command", _boom)
+    monkeypatch.setattr(coordinator, "catalog_fingerprint", _boom)
+    props = {
+        "app_data_request": {"value": "AA==", "data_updated_at": "1"},
+        "d302_monitor": {"value": "AA=="},
+        const.APP_ID_PROPERTY: {"value": 0},
+    }
+    coord = _coord("DL-striker-cb", client=_PollingClient(props=props))
+    coord.command_property = "app_data_request"
+    coord._last_cmd_marker = "0"
+    monkeypatch.setattr(coord, "_app_id_from_props", _boom)
+    assert asyncio.run(coord._async_update_data()) is props
+    assert coord.monitor == {}
+
+
+def test_a_recipe_dump_without_data_says_so(caplog):
+    _coord("DL-millcore").log_recipe_datapoints()
+    assert "no data fetched yet" in caplog.text
+
+
 def test_two_different_profiles_during_a_connect_are_both_sent(monkeypatch):
     """They used to share one kind, so the second one was dropped as a repeat."""
     monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)

@@ -346,10 +346,12 @@ def test_request_json_wraps_invalid_json() -> None:
         ("async_get_devices", (), None),
         ("async_get_devices", (), {}),
         ("async_get_devices", (), ["invalid"]),
+        ("async_get_devices", (), [{"device": "invalid"}]),
         ("async_get_properties", ("dsn-1",), None),
         ("async_get_properties", ("dsn-1",), {}),
         ("async_get_properties", ("dsn-1",), ["invalid"]),
         ("async_get_properties", ("dsn-1",), [{"property": "invalid"}]),
+        ("async_get_properties", ("dsn-1",), [{"property": {"name": 1}}]),
     ],
 )
 def test_read_methods_reject_invalid_response_shapes(
@@ -508,3 +510,8 @@ def test_a_property_answer_without_a_property_is_a_cloud_error(answer: object) -
     client = _authenticated_client(_FakeSession(_FakeResponse(200, answer)))
     with pytest.raises(ayla_client.CloudError, match="unexpected response"):
         asyncio.run(client.async_get_property_resilient("dsn-1", "app_id"))
+
+
+def test_an_empty_answer_is_no_data() -> None:
+    client = _authenticated_client(_FakeSession(_FakeResponse(200, " ")))
+    assert asyncio.run(client._request_json("GET", "https://example.test/x")) is None

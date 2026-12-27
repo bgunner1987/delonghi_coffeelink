@@ -884,3 +884,63 @@ def test_recipe_dump_never_renders_the_profile_channel(soul_props: dict):
     assert lines[0].startswith("d001_rec_espresso [family b0f0] = ")
     assert not any("a9 f0" in line or "data_re" in line for line in lines)
     assert const.CMD_FAMILY_PROFILE not in const.DUMPABLE_BLOB_FAMILIES
+
+
+# --- frames nobody should ever see, and what they do ------------------------
+
+
+@pytest.mark.parametrize(
+    "data", [None, {}, {"start": ["not", "a", "mapping"]}, {"start": {"x": 1}}]
+)
+def test_damaged_storage_restores_nothing(data):
+    assert cb.deserialize_learned_frames(data) == ({}, {}, None)
+
+
+def test_a_replayed_wake_frame_is_validated():
+    assert cb.validate_replayed_wake_frame(cb.build_wake_encoded())
+    assert not cb.validate_replayed_wake_frame(cb.build_standby_encoded())
+    broken = bytearray(base64.b64decode(cb.build_wake_encoded()))
+    broken[6] ^= 0xFF
+    assert not cb.validate_replayed_wake_frame(base64.b64encode(broken).decode())
+
+
+def test_a_beverage_frame_with_an_impossible_length_is_reported_not_guessed():
+    frame = bytearray(base64.b64decode(cb.build_and_encode(0x10, const.ACTION_START)))
+    frame[1] = 0xFF
+    decoded = cb.decode_command(base64.b64encode(frame).decode())
+    assert decoded["error"] == "length byte inconsistent with payload"
+    assert cb.learnable_beverage_id(decoded) is None
+
+
+@pytest.mark.parametrize(
+    "decoded",
+    [
+        {"type": "beverage", "crc_valid": True, "beverage_id": "zz"},
+        {"type": "beverage", "crc_valid": True, "beverage_id": None},
+        {"type": "beverage", "crc_valid": True},
+    ],
+)
+def test_an_unreadable_beverage_id_is_never_learned(decoded):
+    assert cb.learnable_beverage_id(decoded) is None
+    assert cb.builder_structural_b64({**decoded, "beverage_id": "zz"}) is None
+
+
+def test_an_unreadable_profile_cannot_be_compared():
+    assert cb.builder_structural_b64({"type": "profile"}) is None
+    assert cb.builder_structural_b64({"type": "profile", "profile": 999}) is None
+
+
+def test_every_kind_of_frame_has_a_log_line():
+    assert "power" in cb.summarize_decoded(cb.decode_command(cb.build_wake_encoded()))
+    unknown = cb.decode_command(base64.b64encode(bytes(12)).decode())
+    assert cb.summarize_decoded(unknown).endswith(f"hex=[{unknown['hex']}]")
+
+
+def test_a_power_frame_takes_exactly_two_parameter_bytes():
+    with pytest.raises(ValueError):
+        cb.build_power_command(b"\x02")
+
+
+def test_the_base_profile_claims_no_model_and_no_keepalive():
+    assert mp.ModelProfile.matches("DL-millcore") is False
+    assert mp.ModelProfile().monitor_session_value() is None

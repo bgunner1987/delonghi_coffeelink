@@ -222,3 +222,9 @@ def test_a_datapoint_sharing_only_the_d_number_is_never_matched():
             f"{real_on_soul} must not be published under the label meant for "
             f"{guessed} - matching has to stay exact-full-name"
         )
+
+
+@pytest.mark.parametrize("value", ["{broken", "{broken}", "[1, 2]"])
+def test_damaged_json_is_no_count(value):
+    assert parse_counter_value(value) is None
+    assert counter_breakdown(value) is None
