@@ -2,6 +2,60 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.26.2] - 2026-12-27
+
+Rework for Home Assistant 2026.12 and its integration quality scale. Accounts,
+entities, unique ids, actions and learned frames stay as they are; nothing has to
+be set up again. The commands sent to the machine are byte for byte the same.
+**Requires Home Assistant 2026.12 or newer.**
+
+### Fixed
+- **A start without internet ended in a setup error that was never retried.**
+  Network errors, timeouts and unexpected answers during the login are now retried
+  like every other outage.
+- **Two different profile switches, or on -> off -> on, issued while a cloud
+  session was being set up lost the last command.** The machine kept the first
+  profile, or ended up switched off. Only a repeat of the latest request is
+  dropped now.
+- A command that failed because of the network or the cloud surfaced as an
+  unexpected error; it now says which machine and why, in the language of the user.
+- Floors and labels were offered as target of the actions but never matched a
+  machine.
+- Machine Status of the Eletta Explore flapped to unknown: its limit was shorter
+  than the 4-5 minutes between two of its status reports. The limit is now 15
+  minutes for machines that publish on their own schedule.
+- A token refused by the cloud was used again until it expired.
+- An error text of the login could contain parts of the cloud's answer; it now only
+  names its fields.
+- The device page of the power switch linked to the machine's own IP, which serves
+  nothing.
+- Cancelling an automation while its command waited for a failing cloud session
+  logged an unhandled exception on Python 3.14.
+
+### Added
+- Home Assistant asks for the new password when the cloud refuses the stored one,
+  and password and region can be changed with *Reconfigure*.
+- Machines added to the account appear by themselves; machines missing from it for
+  an hour are removed. A machine no longer on the account can also be deleted by hand.
+- A repair issue for machines that ignore commands until they have been taught from
+  the app.
+- Downloadable diagnostics without personal data.
+- All new texts in Czech, English, French, German, Russian and Swedish.
+- A second test suite against the real Home Assistant (`tests_ha/`).
+
+### Changed
+- The actions exist as soon as the integration is loaded and stay when an account is
+  unloaded or removed; without a machine they say so.
+- Buttons become unavailable together with the other entities once four polls in a
+  row have failed. Shorter outages are still bridged.
+- `send_raw_command` refuses input that is not valid base64.
+- *Software Version*, *Cloud Connection* and *Last Connected* moved to the
+  diagnostic entities. *Last Captured Command*, *Cloud Session app_id* and *Dump
+  Recipe Datapoints* are disabled in new installations; existing ones keep them.
+- The stub tests of the session logic were skipped wherever Home Assistant was
+  installed and failed when forced to run, a leftover of the last merge. They run
+  everywhere again.
+
 ## [0.3.26.1] - 2026-12-05
 
 This fork's first release on top of the original repository
