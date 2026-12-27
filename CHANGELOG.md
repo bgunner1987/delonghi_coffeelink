@@ -24,7 +24,9 @@ be set up again. The commands sent to the machine are byte for byte the same.
 - Machine Status of the Eletta Explore flapped to unknown: its limit was shorter
   than the 4-5 minutes between two of its status reports. The limit is now 15
   minutes for machines that publish on their own schedule.
-- A token refused by the cloud was used again until it expired.
+- A token refused by the cloud was used again until it expired. After a login that
+  was refused, or whose token is refused right away, the next one follows after 5
+  minutes and not with every poll, so an account does not get locked.
 - An error text of the login could contain parts of the cloud's answer; it now only
   names its fields.
 - The device page of the power switch linked to the machine's own IP, which serves

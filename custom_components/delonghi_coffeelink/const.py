@@ -102,6 +102,9 @@ CLOUD_HTTP_TIMEOUT = 30  # seconds, per request
 CLOUD_HTTP_RETRY_COUNT = 2
 CLOUD_HTTP_RETRY_BACKOFF = 1.5  # seconds; multiplied by attempt index
 CLOUD_TRANSIENT_HTTP_CODES = frozenset({429, 502, 503, 504})
+# Pause after a login that was refused or whose token was. The next poll comes 30
+# seconds later; logging in with each one is what gets an account locked.
+CLOUD_LOGIN_PAUSE = 300  # seconds
 # Second line of defence, behind the HTTP retry above: keep serving the last good
 # data for this many CONSECUTIVE failed polls before admitting the device is
 # unavailable (~2 min at a 30 s interval).

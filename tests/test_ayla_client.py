@@ -448,9 +448,12 @@ def test_only_refused_credentials_ask_for_a_new_password(code: int) -> None:
     ],
 )
 def test_other_login_failures_are_not_blamed_on_the_password(outcomes: tuple) -> None:
-    with pytest.raises(ayla_client.AuthError) as err:
+    with pytest.raises((ayla_client.AuthError, ayla_client.CloudError)) as err:
         _login(*outcomes)
     assert not isinstance(err.value, ayla_client.InvalidCredentialsError)
+    # A server fault is an outage: only a refusal pauses the next login.
+    outage = "Server Error" in str(err.value) or "503" in str(err.value)
+    assert isinstance(err.value, ayla_client.CloudError) is outage
 
 
 def test_a_missing_access_token_does_not_put_the_other_tokens_in_the_log() -> None:

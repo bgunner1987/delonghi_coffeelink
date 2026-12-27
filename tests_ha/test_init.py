@@ -309,6 +309,71 @@ async def test_a_refused_password_while_running_leads_to_reauth(
     assert hass.states.get("switch.soul_power").state == "unavailable"
 
 
+@pytest.mark.parametrize(
+    ("answer", "failure"),
+    [
+        ({"errorCode": 403120, "errorMessage": "Account temporarily locked"}, None),
+        (None, 401),
+    ],
+)
+async def test_no_login_loop(
+    hass: HomeAssistant,
+    cloud: FakeCloud,
+    freezer: FrozenDateTimeFactory,
+    setup,
+    answer: dict[str, Any] | None,
+    failure: int | None,
+) -> None:
+    """A locked account or a refused fresh token must not mean a login per poll."""
+    await setup()
+    accepted = cloud.login
+    cloud.login = answer or accepted
+    cloud.failure = failure
+    await _poll(hass, freezer, 3600)
+    cloud.logins = 0
+    for _ in range(20):  # ten minutes
+        await _poll(hass, freezer)
+    assert 1 <= cloud.logins <= 3
+    # Not a question of the password, so nobody is asked for one.
+    assert not hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+
+    cloud.login, cloud.failure = accepted, None
+    for _ in range(11):
+        await _poll(hass, freezer)
+    assert hass.states.get("switch.soul_power").state == "off"
+
+
+async def test_a_token_revoked_later_costs_one_login(
+    hass: HomeAssistant, cloud: FakeCloud, freezer: FrozenDateTimeFactory, setup
+) -> None:
+    """The next poll is back in, and two machines do not log in twice."""
+    cloud.add_eletta()
+    await setup()
+    await _poll(hass, freezer, 600)
+    cloud.logins = 0
+    cloud.failure = 401
+    await _poll(hass, freezer)
+    cloud.failure = None
+    await _poll(hass, freezer)
+    await _poll(hass, freezer)
+    assert cloud.logins == 1
+    assert hass.states.get("switch.soul_power").state == "off"
+
+
+async def test_an_outage_while_logging_in_does_not_pause(
+    hass: HomeAssistant, cloud: FakeCloud, freezer: FrozenDateTimeFactory, setup
+) -> None:
+    """Without an answer nothing was refused: back with the next poll."""
+    await setup()
+    cloud.failure = aiohttp.ClientConnectionError("no route")
+    await _poll(hass, freezer, 3600)
+    cloud.failure = None
+    cloud.logins = 0
+    await _poll(hass, freezer)
+    assert cloud.logins == 1
+    assert hass.states.get("switch.soul_power").state == "off"
+
+
 async def test_unloading_ends_a_connect_that_is_still_running(
     hass: HomeAssistant, cloud: FakeCloud, learned: None, setup
 ) -> None:

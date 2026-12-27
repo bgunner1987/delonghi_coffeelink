@@ -23,6 +23,7 @@ from .const import (
     CLOUD_HTTP_RETRY_BACKOFF,
     CLOUD_HTTP_RETRY_COUNT,
     CLOUD_HTTP_TIMEOUT,
+    CLOUD_LOGIN_PAUSE,
     CLOUD_TRANSIENT_HTTP_CODES,
     DEFAULT_REGION,
     GIGYA_API_KEY,
@@ -97,6 +98,11 @@ class DelonghiAylaClient:
         self._region = AYLA_REGIONS[region]
         self._access_token: str | None = None
         self._expires_at: float = 0
+        self._login_lock = asyncio.Lock()
+        self._logged_in_at: float | None = None
+        # What the last login ended with if it must not be tried again yet.
+        self._login_error: AuthError | CloudError | None = None
+        self._login_not_before: float = 0
 
     @property
     def ads_url(self) -> str:
@@ -109,20 +115,41 @@ class DelonghiAylaClient:
         await self._ayla_sso_sign_in(jwt)
 
     async def async_ensure_auth(self) -> None:
-        """Refresh access_token if expired."""
-        if not self._access_token or time.time() > self._expires_at - 30:
-            await self.async_authenticate()
+        """Log in when there is no valid token: one at a time, and not in a loop."""
+        async with self._login_lock:
+            if self._access_token and time.time() <= self._expires_at - 30:
+                return
+            if self._login_error and time.monotonic() < self._login_not_before:
+                raise type(self._login_error)(str(self._login_error))
+            self._login_error = None
+            try:
+                await self.async_authenticate()
+            except AuthError as err:
+                self._pause_logins(err, time.monotonic())
+                raise
+
+    def _pause_logins(self, error: AuthError | CloudError, since: float) -> None:
+        """Answer with this error until the cloud may be asked again."""
+        self._login_error = error
+        self._login_not_before = since + CLOUD_LOGIN_PAUSE
 
     def _auth_headers(self) -> dict[str, str]:
         return {"Authorization": f"auth_token {self._access_token}"}
 
-    def _drop_refused_token(self, status: int) -> None:
+    def _drop_refused_token(self, status: int, headers: dict[str, str]) -> None:
         """Log in again before the next call when the cloud refuses our token.
 
-        A token revoked before its expiry would otherwise be used until then.
+        A token revoked before its expiry would otherwise be used until then. If
+        the token is fresh, another one will not help either, so that waits.
         """
-        if status == 401:
-            self._access_token = None
+        if status != 401 or headers != self._auth_headers():
+            return  # not refused, or another call has already got a new one
+        self._access_token = None
+        if self._logged_in_at is not None:
+            self._pause_logins(
+                CloudError("The cloud refuses a fresh login", http_status=status),
+                self._logged_in_at,
+            )
 
     @staticmethod
     def _value_hint(value: Any) -> str:
@@ -168,12 +195,13 @@ class DelonghiAylaClient:
         last_error: CloudError | None = None
         for attempt in range(CLOUD_HTTP_RETRY_COUNT + 1):
             started = time.monotonic()
+            headers = self._auth_headers()
             try:
                 async with self._session.request(
                     method,
                     url,
                     timeout=_TIMEOUT,
-                    headers=self._auth_headers(),
+                    headers=headers,
                     json=json_body,
                     data=data,
                 ) as resp:
@@ -202,7 +230,7 @@ class DelonghiAylaClient:
                         continue
 
                     if resp.status not in ok_status:
-                        self._drop_refused_token(resp.status)
+                        self._drop_refused_token(resp.status, headers)
                         raise CloudError(
                             f"{op or method} failed (HTTP {resp.status}): {text[:300]}",
                             http_status=resp.status,
@@ -306,6 +334,8 @@ class DelonghiAylaClient:
             message = f"Gigya login failed: {body.get('errorMessage')} (code {code})"
             if code in _GIGYA_CREDENTIAL_ERRORS:
                 raise InvalidCredentialsError(message)
+            if isinstance(code, int) and code >= 500000:
+                raise CloudError(message)
             raise AuthError(message)
 
         try:
@@ -350,6 +380,8 @@ class DelonghiAylaClient:
             "app_secret": self._region["app_secret"],
         }
         status, text = await self._post(url, "Ayla SSO", data=data)
+        if status >= 500:
+            raise CloudError(f"Ayla SSO failed (HTTP {status})", http_status=status)
         if status not in (200, 201):
             raise AuthError(f"Ayla SSO failed (HTTP {status}): {text[:300]}")
         body = self._login_answer(text, "Ayla SSO")
@@ -357,6 +389,7 @@ class DelonghiAylaClient:
             # Names only: the answer may carry other tokens.
             raise AuthError(f"Ayla SSO: no access_token among {sorted(body)}")
         self._access_token = body["access_token"]
+        self._logged_in_at = time.monotonic()
         self._expires_at = time.time() + body.get("expires_in", 3600)
 
     async def async_get_devices(self) -> list[AylaDevice]:
@@ -431,15 +464,16 @@ class DelonghiAylaClient:
         a second write could brew a second cup.
         """
         await self.async_ensure_auth()
+        headers = self._auth_headers()
         url = f"{self.ads_url}/apiv1/dsns/{dsn}/properties/{property_name}/datapoints.json"
         status, text = await self._post(
             url,
             f"set_property {property_name}",
-            headers=self._auth_headers(),
+            headers=headers,
             json={"datapoint": {"value": value}},
         )
         if status not in (200, 201):
-            self._drop_refused_token(status)
+            self._drop_refused_token(status, headers)
             raise CloudError(
                 f"set_property {property_name} failed (HTTP {status}): {text[:300]}",
                 http_status=status,
@@ -459,7 +493,8 @@ class DelonghiAylaClient:
         prop = data.get("property") if isinstance(data, dict) else None
         if not isinstance(prop, dict):
             raise CloudError(
-                f"get_property {property_name}: unexpected response {data!r}"
+                f"get_property {property_name}: unexpected response, "
+                f"got {type(prop).__name__}"
             )
         raw = prop.get("value")
         _LOGGER.debug(
