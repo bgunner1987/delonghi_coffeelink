@@ -84,8 +84,8 @@ def _soul_properties() -> dict[str, dict[str, Any]]:
 
 def _eletta_properties() -> dict[str, dict[str, Any]]:
     return {
-        "app_data_request": {"value": None, "data_updated_at": "t0"},
-        "app_data_response": {"value": None, "data_updated_at": "t0"},
+        "app_data_request": {"value": "DQ2D8A==", "data_updated_at": "t0"},
+        "app_data_response": {"value": "DQ2D8A==", "data_updated_at": "t0"},
         "app_device_connected": {"value": "1"},
         "app_id": {"value": "0"},
         "d302_monitor_machine": {"value": monitor_blob(7)},
