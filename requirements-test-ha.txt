@@ -1,0 +1,4 @@
+# The suite in tests_ha/ runs against the real Home Assistant (Python 3.14).
+# The extra is not about Bluetooth here: the fixtures of the package patch it.
+pytest-homeassistant[bluetooth]==2026.12.3
+pytest-cov>=7.1.0,<8

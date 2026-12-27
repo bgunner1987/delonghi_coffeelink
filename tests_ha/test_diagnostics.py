@@ -37,9 +37,7 @@ async def test_diagnostics(
     assert soul["properties"]["d280_mchn_sett_pin"]["value"] == "int"
     assert eletta["learned_start_frames"] == [2]
     assert eletta["uses_device_cloud_app_id"] is True
-    assert eletta["properties"]["d270_serialnumber"]["value"] == (
-        "str, 19 characters"
-    )
+    assert eletta["properties"]["d270_serialnumber"]["value"] == ("str, 19 characters")
 
     text = json.dumps(result)
     for secret in (

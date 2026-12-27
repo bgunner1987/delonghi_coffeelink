@@ -71,7 +71,6 @@ def healthy(cloud: FakeCloud) -> dict[str, Any]:
     return {"login": cloud.login, "devices": cloud.devices}
 
 
-
 async def test_user_creates_the_entry(hass: HomeAssistant, cloud: FakeCloud) -> None:
     """The e-mail is stored as typed, trimmed, and identifies the entry lowercase."""
     result = await hass.config_entries.flow.async_init(
