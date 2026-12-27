@@ -391,7 +391,11 @@ async def test_short_outages_are_bridged_and_long_ones_shown(
 ) -> None:
     """All entities with a state go together, and the log says it once each way."""
     await setup()
-    entities = ("switch.soul_power", "sensor.soul_machine_status", "sensor.soul_total_tea")
+    entities = (
+        "switch.soul_power",
+        "sensor.soul_machine_status",
+        "sensor.soul_total_tea",
+    )
     caplog.set_level("INFO")
     caplog.clear()
 
