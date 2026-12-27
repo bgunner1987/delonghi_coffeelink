@@ -351,7 +351,8 @@ machine last published it:
 
 *Status Last Published* shows when the machine last reported. If the cloud does
 not answer, the last values stay for up to three polls; after that all entities
-become unavailable until it answers again.
+except the buttons become unavailable until it answers again. A button pressed
+meanwhile tries its command and reports an error if it does not get through.
 
 ## Known limitations
 
@@ -396,7 +397,7 @@ long.
 see [How the data is updated](#how-the-data-is-updated). If *Status Last Published*
 does not move although the machine is on, restart it at the mains.
 
-**All entities are unavailable** - the cloud has not answered for about two minutes.
+**Everything but the buttons is unavailable** - the cloud has not answered for about two minutes.
 The log contains the reason; the integration recovers by itself.
 
 **Home Assistant asks to sign in again** - the cloud refuses the stored password,

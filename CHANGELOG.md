@@ -46,8 +46,6 @@ be set up again. The commands sent to the machine are byte for byte the same.
 ### Changed
 - The actions exist as soon as the integration is loaded and stay when an account is
   unloaded or removed; without a machine they say so.
-- Buttons become unavailable together with the other entities once four polls in a
-  row have failed. Shorter outages are still bridged.
 - `send_raw_command` refuses input that is not valid base64.
 - *Software Version*, *Cloud Connection* and *Last Connected* moved to the
   diagnostic entities. *Last Captured Command*, *Cloud Session app_id* and *Dump

@@ -389,9 +389,9 @@ async def test_short_outages_are_bridged_and_long_ones_shown(
     caplog: pytest.LogCaptureFixture,
     setup,
 ) -> None:
-    """All entities go together, and the log says it once each way."""
+    """All entities with a state go together, and the log says it once each way."""
     await setup()
-    entities = ("switch.soul_power", "button.soul_espresso", "sensor.soul_total_tea")
+    entities = ("switch.soul_power", "sensor.soul_machine_status", "sensor.soul_total_tea")
     caplog.set_level("INFO")
     caplog.clear()
 
@@ -422,6 +422,27 @@ async def test_short_outages_are_bridged_and_long_ones_shown(
     cloud.failure = None
     await _poll(hass, freezer)
     assert caplog.text.count("poll recovered") == 1
+
+
+async def test_a_button_pressed_during_a_long_outage_reports_its_failure(
+    hass: HomeAssistant, cloud: FakeCloud, freezer: FrozenDateTimeFactory, setup
+) -> None:
+    """An unavailable button would be skipped without a word by Home Assistant."""
+    await setup()
+    before = _state(hass, "button.soul_standby")
+    cloud.failure = 503
+    for _ in range(TRANSIENT_FAILURE_TOLERANCE + 2):
+        await _poll(hass, freezer)
+    assert _state(hass, "switch.soul_power").state == "unavailable"
+    with pytest.raises(HomeAssistantError) as err:
+        await _press(hass, "button.soul_standby")
+    assert err.value.translation_key == "command_failed"
+
+    # Writing may well work again before the next poll does.
+    cloud.failure = None
+    await _press(hass, "button.soul_standby")
+    assert len(cloud.commands(SOUL)) == 1
+    assert before.state == "unknown"
 
 
 async def test_an_offline_machine_refuses_commands(

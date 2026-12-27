@@ -51,7 +51,9 @@ rules:
     comment: >-
       Up to three failed polls in a row are bridged with the last data, because
       single timeouts of the vendor cloud are common. After that every entity
-      is unavailable.
+      with a state is unavailable. The buttons have none that could be outdated
+      and stay available: Home Assistant skips a press on an unavailable entity
+      without an error, while a failed command is reported.
   integration-owner: done
   log-when-unavailable: done
   parallel-updates: done

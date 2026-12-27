@@ -2466,21 +2466,18 @@ def _buttons(coord):
     ]
 
 
-def test_buttons_follow_the_poll_once_the_tolerated_failures_are_used_up():
-    """The logbook renders every button state change as "Pressed".
+def test_buttons_stay_available_across_a_long_outage():
+    """Home Assistant skips a press on an unavailable button without an error.
 
-    A single Ayla 504 used to take the whole platform unavailable, which the
-    logbook drew as every button being pressed. Such blips no longer reach
-    `last_update_success` at all (see the tolerance cases below), so the buttons
-    need no override of their own. A real outage does take them out, like every
-    other entity of a machine the cloud cannot be asked about.
+    An automation switching the machine off would go on as if it had. And the
+    logbook renders every button state change as "Pressed", so the return from
+    `unavailable` was drawn as every button being pressed in the same second -
+    and fires any `state` trigger watching them.
     """
     coord = _coord("DL-millcore")
-    for entity in _buttons(coord):
-        assert entity.available is True, f"{type(entity).__name__} is unavailable"
     coord.last_update_success = False
     for entity in _buttons(coord):
-        assert entity.available is False, f"{type(entity).__name__} claims to work"
+        assert entity.available is True, f"{type(entity).__name__} went unavailable"
 
 
 def test_an_available_button_still_refuses_an_offline_machine():

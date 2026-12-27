@@ -50,7 +50,25 @@ async def async_setup_entry(
     entry.runtime_data.async_for_each_machine(_add_machine)
 
 
-class DelonghiStartBeverageButton(DelonghiEntity, ButtonEntity):
+class DelonghiButton(DelonghiEntity, ButtonEntity):
+    """Base of every button: available even while the polls fail."""
+
+    @property
+    @override
+    def available(self) -> bool:
+        """Stay pressable during an outage - on purpose.
+
+        Home Assistant skips a press on an unavailable entity without an error,
+        so an automation would believe it had switched the machine off. Pressed
+        during an outage the command is tried and its failure reported; an
+        offline machine is refused by the coordinator. The way through
+        unavailable would also be a state change, which the logbook shows as
+        "Pressed" and which fires the state triggers watching the button.
+        """
+        return True
+
+
+class DelonghiStartBeverageButton(DelonghiButton):
     """Press to START a specific beverage."""
 
     def __init__(self, coord: DelonghiCoordinator, bev_id: int, key: str) -> None:
@@ -64,7 +82,7 @@ class DelonghiStartBeverageButton(DelonghiEntity, ButtonEntity):
         await self.coordinator.async_send_beverage(self._bev_id, ACTION_START)
 
 
-class DelonghiWakeButton(DelonghiEntity, ButtonEntity):
+class DelonghiWakeButton(DelonghiButton):
     """Wake the machine from standby (captured cmd family 0x84 0x0f)."""
 
     def __init__(self, coord: DelonghiCoordinator) -> None:
@@ -77,7 +95,7 @@ class DelonghiWakeButton(DelonghiEntity, ButtonEntity):
         await self.coordinator.async_send_wake()
 
 
-class DelonghiStandbyButton(DelonghiEntity, ButtonEntity):
+class DelonghiStandbyButton(DelonghiButton):
     """Put the machine in standby / power it off (cmd family 0x84 0x0f, params 01 01).
 
     Same effect as pressing the physical power button. Validated live on the
@@ -95,7 +113,7 @@ class DelonghiStandbyButton(DelonghiEntity, ButtonEntity):
         await self.coordinator.async_send_standby()
 
 
-class DelonghiStopButton(DelonghiEntity, ButtonEntity):
+class DelonghiStopButton(DelonghiButton):
     """Press to STOP currently-running beverage (uses hot_water id + stop action as generic)."""
 
     def __init__(self, coord: DelonghiCoordinator) -> None:
@@ -111,7 +129,7 @@ class DelonghiStopButton(DelonghiEntity, ButtonEntity):
         await self.coordinator.async_send_beverage(0x10, ACTION_STOP)
 
 
-class DelonghiDumpRecipesButton(DelonghiEntity, ButtonEntity):
+class DelonghiDumpRecipesButton(DelonghiButton):
     """Diagnostic: log the machine's stored recipe datapoints (read-only).
 
     Sends nothing to the machine - only dumps the recipe definitions it already
@@ -130,7 +148,7 @@ class DelonghiDumpRecipesButton(DelonghiEntity, ButtonEntity):
         self.coordinator.log_recipe_datapoints()
 
 
-class DelonghiSetProfileButton(DelonghiEntity, ButtonEntity):
+class DelonghiSetProfileButton(DelonghiButton):
     """Switch the machine to one user profile (a9 f0), one button per profile.
 
     A button and deliberately not a select: a profile changed on the machine's
