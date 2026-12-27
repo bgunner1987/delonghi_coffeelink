@@ -11,7 +11,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr, issue_registry as ir
 
-from .ayla_client import AylaDevice, DelonghiAylaClient
+from .ayla_client import AylaDevice, DelonghiAylaClient, mask_dsn
 from .const import DOMAIN
 from .coordinator import DelonghiCoordinator, learn_issue_id
 
@@ -96,7 +96,7 @@ class DelonghiAccount:
             del self._pending[device.dsn]
             coord.on_machines_listed = self.async_machines_listed
             self.coordinators.append(coord)
-            _LOGGER.info("New machine on the account: %s", device.name)
+            _LOGGER.info("New machine on the account: %s", mask_dsn(device.name))
             for add_machine in self._machine_callbacks:
                 add_machine(coord)
         finally:

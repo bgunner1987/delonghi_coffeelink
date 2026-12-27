@@ -309,6 +309,38 @@ async def test_a_refused_password_while_running_leads_to_reauth(
     assert hass.states.get("switch.soul_power").state == "unavailable"
 
 
+async def test_the_log_names_no_account_and_no_serial_number(
+    hass: HomeAssistant,
+    cloud: FakeCloud,
+    learned: None,
+    freezer: FrozenDateTimeFactory,
+    caplog: pytest.LogCaptureFixture,
+    setup,
+) -> None:
+    """The README asks for the debug log in public issues."""
+    caplog.set_level("DEBUG")
+    cloud.add_eletta()
+    cloud.devices[1]["product_name"] = ELETTA
+    entry = await setup()
+    for coord in entry.runtime_data.coordinators:
+        await coord.async_send_wake()
+        coord.log_recipe_datapoints()
+    cloud.failure = 503
+    for _ in range(5):
+        await _poll(hass, freezer)
+    cloud.failure = None
+    await _poll(hass, freezer)
+
+    ours = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name.startswith("custom_components")
+    ]
+    assert any("dsn=...0002" in message for message in ours)
+    for secret in (SOUL, ELETTA, EMAIL, PASSWORD, "auth_token", "jwt"):
+        assert not [message for message in ours if secret in message], secret
+
+
 @pytest.mark.parametrize(
     ("answer", "failure"),
     [

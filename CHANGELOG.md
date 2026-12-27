@@ -29,6 +29,11 @@ be set up again. The commands sent to the machine are byte for byte the same.
   minutes and not with every poll, so an account does not get locked.
 - An error text of the login could contain parts of the cloud's answer; it now only
   names its fields.
+- The log, which bug reports are asked to contain, carried the full serial number of
+  the machine. It now shows the last four characters only.
+- A command repeated while a cloud session was being set up was lost when the first
+  one had been cancelled, or when a stop had come between two starts. With several
+  machines, one waited for the connect of the other and brewed minutes late.
 - The device page of the power switch linked to the machine's own IP, which serves
   nothing.
 - Cancelling an automation while its command waited for a failing cloud session

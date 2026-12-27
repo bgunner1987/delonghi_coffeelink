@@ -16,6 +16,7 @@ from .ayla_client import (
     CloudError,
     DelonghiAylaClient,
     InvalidCredentialsError,
+    mask_dsn,
 )
 from .const import CONF_EMAIL, CONF_PASSWORD, CONF_REGION, DEFAULT_REGION, DOMAIN
 from .coordinator import DelonghiCoordinator
@@ -72,7 +73,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: DelonghiConfigEntry) -> 
         _LOGGER.debug(
             "Discovered DeLonghi device: dsn=%s oem_model=%s model=%s sw_version=%s "
             "connection_status=%s lan_ip=%s",
-            device.dsn,
+            mask_dsn(device.dsn),
             device.oem_model,
             device.model,
             device.sw_version,
@@ -87,7 +88,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: DelonghiConfigEntry) -> 
         await coord.async_config_entry_first_refresh()
         _LOGGER.debug(
             "Ayla properties for dsn=%s (%d total): %s",
-            device.dsn,
+            mask_dsn(device.dsn),
             len(coord.data),
             ", ".join(sorted(coord.data)),
         )

@@ -31,6 +31,7 @@ from .ayla_client import (
     CloudError,
     DelonghiAylaClient,
     InvalidCredentialsError,
+    mask_dsn,
     normalize_signed_app_id,
 )
 from .catalog import (
@@ -126,7 +127,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             hass,
             _LOGGER,
             config_entry=entry,
-            name=f"{DOMAIN}_{device.dsn}",
+            name=f"{DOMAIN}_{mask_dsn(device.dsn)}",
             update_interval=timedelta(seconds=DEFAULT_SCAN_INTERVAL),
         )
         self.client = client
@@ -281,7 +282,9 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise
         if 0 < self._consecutive_failures <= TRANSIENT_FAILURE_TOLERANCE:
             # A longer outage is reported as recovered by the base class.
-            _LOGGER.info("Delonghi poll recovered for dsn=%s", self.device.dsn)
+            _LOGGER.info(
+                "Delonghi poll recovered for dsn=%s", mask_dsn(self.device.dsn)
+            )
         self._consecutive_failures = 0
         return props
 
@@ -411,7 +414,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.info(
                 "Keeping the monitor session alive for dsn=%s: writing '%s' every "
                 "%ds so the machine keeps publishing its status (issue #14)",
-                self.device.dsn,
+                mask_dsn(self.device.dsn),
                 self.connected_property,
                 MONITOR_KEEPALIVE_INTERVAL,
             )
@@ -428,13 +431,13 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.warning(
                     "Monitor session keepalive failed for dsn=%s: %s. Machine "
                     "Status will freeze on its last value until this recovers",
-                    self.device.dsn,
+                    mask_dsn(self.device.dsn),
                     err,
                 )
             else:
                 _LOGGER.debug(
                     "Monitor session keepalive still failing for dsn=%s (%d in a row)",
-                    self.device.dsn,
+                    mask_dsn(self.device.dsn),
                     self._keepalive_failures,
                     exc_info=True,
                 )
@@ -443,7 +446,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._keepalive_failures:
             _LOGGER.warning(
                 "Monitor session keepalive recovered for dsn=%s after %d failure(s)",
-                self.device.dsn,
+                mask_dsn(self.device.dsn),
                 self._keepalive_failures,
             )
             self._keepalive_failures = 0
@@ -496,7 +499,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     _LOGGER.debug(
                         "No machine beverage catalogue yet for dsn=%s "
                         "(no readable recipe blobs in %d properties)",
-                        self.device.dsn,
+                        mask_dsn(self.device.dsn),
                         len(props),
                     )
                 return
@@ -506,7 +509,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.log(
                 logging.INFO if first else logging.DEBUG,
                 "Machine beverage catalogue for dsn=%s: %s",
-                self.device.dsn,
+                mask_dsn(self.device.dsn),
                 catalog_summary(catalog),
             )
         except Exception:
@@ -559,7 +562,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.info(
                     "Using monitor property '%s' for dsn=%s (oem_model=%s)",
                     name,
-                    self.device.dsn,
+                    mask_dsn(self.device.dsn),
                     self.device.oem_model,
                 )
                 self.monitor_property = name
@@ -622,7 +625,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "Using %s property '%s' for dsn=%s (oem_model=%s)",
                     kind,
                     candidate,
-                    self.device.dsn,
+                    mask_dsn(self.device.dsn),
                     self.device.oem_model,
                 )
                 return candidate
@@ -631,7 +634,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "No %s property among %s for dsn=%s (sniffer will skip it)",
                 kind,
                 candidates,
-                self.device.dsn,
+                mask_dsn(self.device.dsn),
             )
             return None
         raise UpdateFailed(
@@ -687,7 +690,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "Machine dsn=%s was last seen Offline %.0fs ago and the cloud has not been "
                 "reachable since; sending anyway rather than blocking on a stale "
                 "status",
-                self.device.dsn,
+                mask_dsn(self.device.dsn),
                 time.time() - self._device_seen_at,
             )
             return
@@ -696,7 +699,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "(last connected: %s). The cloud would accept the write and the machine "
             "would never receive it. Check that the machine is powered at the mains "
             "and joined to WiFi (Coffee Link app)",
-            self.device.dsn,
+            mask_dsn(self.device.dsn),
             self.device.connected_at or "unknown",
         )
         raise HomeAssistantError(
@@ -757,7 +760,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         _LOGGER.info(
             "Cloud session id for dsn=%s is now %s (%d / 0x%08x)",
-            self.device.dsn,
+            mask_dsn(self.device.dsn),
             "the machine's own signature"
             if new_id is not None
             else "the default constant",
@@ -803,7 +806,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             status = getattr(err, "http_status", None)
             _LOGGER.debug(
                 "Live app_id fetch failed for dsn=%s (http=%s): %s",
-                self.device.dsn,
+                mask_dsn(self.device.dsn),
                 status,
                 err,
             )
@@ -827,7 +830,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         last_ok = False
         _LOGGER.debug(
             "Waiting for cloud session confirm on dsn=%s (timeout=%ds, want app_id=%d)",
-            self.device.dsn,
+            mask_dsn(self.device.dsn),
             CONNECT_CONFIRM_TIMEOUT,
             want,
         )
@@ -851,7 +854,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "(polls=%d, cloud_errors=%d)",
                     app_id,
                     app_id & 0xFFFFFFFF,
-                    self.device.dsn,
+                    mask_dsn(self.device.dsn),
                     elapsed,
                     poll_count,
                     cloud_errors,
@@ -875,7 +878,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.debug(
                     "Still waiting for cloud session confirm on dsn=%s (%.0fs/%ds, "
                     "app_id=%s, want=%d, polls=%d, cloud_errors=%d)",
-                    self.device.dsn,
+                    mask_dsn(self.device.dsn),
                     now - started,
                     CONNECT_CONFIRM_TIMEOUT,
                     app_id if fetch_ok else "fetch_failed",
@@ -888,7 +891,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "Connect POST sent but app_id not confirmed after %ds on dsn=%s "
             "(last app_id=%s, want=%d, polls=%d, cloud_errors=%d)",
             CONNECT_CONFIRM_TIMEOUT,
-            self.device.dsn,
+            mask_dsn(self.device.dsn),
             last_app_id if last_ok else "fetch_failed",
             want,
             poll_count,
@@ -916,7 +919,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         _LOGGER.warning(
             "%s for dsn=%s; another connect may be attempted in %.0fs",
             reason,
-            self.device.dsn,
+            mask_dsn(self.device.dsn),
             delay,
             exc_info=exc_info,
         )
@@ -933,7 +936,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         _LOGGER.debug(
             "Cloud session connect already in progress for dsn=%s; "
             "joining existing task",
-            self.device.dsn,
+            mask_dsn(self.device.dsn),
         )
         # One cancelled service/button caller must not cancel the shared
         # machine-level connect. Unload cancels the tracked task explicitly.
@@ -982,7 +985,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     app_id if app_id is not None else "None",
                     unsigned,
                     holder,
-                    self.device.dsn,
+                    mask_dsn(self.device.dsn),
                 )
                 self._last_seen_app_id = app_id
             self._session_confirmed = (
@@ -994,7 +997,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if app_id == 0 and self._integration_app_id != self._own_app_id():
                 _LOGGER.info(
                     "Foreign cloud session released on dsn=%s; reverting to own app_id",
-                    self.device.dsn,
+                    mask_dsn(self.device.dsn),
                 )
                 self._integration_app_id = self._own_app_id()
                 self._last_connect_at = 0
@@ -1006,7 +1009,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if app_id in (None, 0) and self._integration_app_id != self._own_app_id():
             _LOGGER.info(
                 "No cloud session holder on dsn=%s; reverting to own app_id before connect",
-                self.device.dsn,
+                mask_dsn(self.device.dsn),
             )
             self._integration_app_id = self._own_app_id()
             self._last_connect_at = 0
@@ -1098,7 +1101,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._revert_foreign_app_id_if_session_clear(app_id)
                     _LOGGER.debug(
                         "Cold cloud session connect starting dsn=%s (app_id before=%s)",
-                        self.device.dsn,
+                        mask_dsn(self.device.dsn),
                         app_id,
                     )
                     posted_app_id = await self._post_cloud_session()
@@ -1146,7 +1149,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.info(
                 "Adopting foreign cloud session app_id=%d for dsn=%s",
                 app_id,
-                self.device.dsn,
+                mask_dsn(self.device.dsn),
             )
             self._integration_app_id = app_id
             self._last_connect_at = time.time()
@@ -1154,7 +1157,9 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
 
         if self._session_is_fresh(app_id):
-            _LOGGER.debug("Cloud session warm cache hit for dsn=%s", self.device.dsn)
+            _LOGGER.debug(
+                "Cloud session warm cache hit for dsn=%s", mask_dsn(self.device.dsn)
+            )
             self._reset_session_connect_backoff()
             return
 
@@ -1167,7 +1172,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.warning(
                 "Refusing a command for dsn=%s for another %.0fs: the last cloud "
                 "session connect failed (refused loudly, not dropped silently)",
-                self.device.dsn,
+                mask_dsn(self.device.dsn),
                 retry_in,
             )
             raise self._session_error(
@@ -1177,7 +1182,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._ensure_open()
         _LOGGER.debug(
             "Scheduling cloud session connect for dsn=%s (confirm timeout=%ds)",
-            self.device.dsn,
+            mask_dsn(self.device.dsn),
             CONNECT_CONFIRM_TIMEOUT,
         )
         task = self.hass.async_create_background_task(
@@ -1241,7 +1246,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.debug(
                     "%s was sent for dsn=%s in the meantime; not sending it twice",
                     kind,
-                    self.device.dsn,
+                    mask_dsn(self.device.dsn),
                 )
                 if sent.error is not None:
                     raise sent.error
@@ -1348,7 +1353,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.warning(
                     "CAPTURED app->machine command on %s (dsn=%s): %s | %s",
                     prop_name,
-                    self.device.dsn,
+                    mask_dsn(self.device.dsn),
                     value,
                     summary,
                 )
@@ -1365,7 +1370,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.debug(
                 "Machine->app response on %s (dsn=%s): %s | %s",
                 prop_name,
-                self.device.dsn,
+                mask_dsn(self.device.dsn),
                 value,
                 summarize_decoded(decoded),
             )
@@ -1425,7 +1430,9 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         if total:
             _LOGGER.debug(
-                "Restored %d learned Eletta frame(s) for dsn=%s", total, self.device.dsn
+                "Restored %d learned Eletta frame(s) for dsn=%s",
+                total,
+                mask_dsn(self.device.dsn),
             )
 
     def log_recipe_datapoints(self) -> None:
@@ -1442,7 +1449,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         _LOGGER.warning(
             "=== DeLonghi recipe datapoint dump (dsn=%s, %d entries) BEGIN ===\n"
             "catalogue: %s\n%s\n=== recipe datapoint dump END ===",
-            self.device.dsn,
+            mask_dsn(self.device.dsn),
             len(lines),
             catalog_summary(self.catalog),
             "\n".join(lines),
@@ -1761,7 +1768,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "Sending a raw command to dsn=%s while the cloud reports it Offline "
                 "(last connected: %s). The cloud will accept the write and the "
                 "machine will most likely never receive it",
-                self.device.dsn,
+                mask_dsn(self.device.dsn),
                 self.device.connected_at or "unknown",
             )
 

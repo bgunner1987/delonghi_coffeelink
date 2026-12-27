@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from typing import Any
 import urllib.parse
@@ -31,6 +32,15 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def mask_dsn(text: str) -> str:
+    """Shorten the serial numbers in a text for the log.
+
+    Logs get pasted into public issues. The last four characters are enough to
+    tell the machines of one account apart.
+    """
+    return re.sub(r"\bAC\w+(?=\w{4}\b)", "...", text)
 
 
 class AuthError(Exception):
@@ -167,7 +177,7 @@ class DelonghiAylaClient:
         detail: str = "",
     ) -> None:
         msg = "%s %s -> HTTP %d (%.0fms)%s"
-        args: tuple[Any, ...] = (method, url, status, elapsed_ms, detail)
+        args: tuple[Any, ...] = (method, mask_dsn(url), status, elapsed_ms, detail)
         _LOGGER.debug(msg, *args)
 
     async def _request_json(
@@ -232,7 +242,8 @@ class DelonghiAylaClient:
                     if resp.status not in ok_status:
                         self._drop_refused_token(resp.status, headers)
                         raise CloudError(
-                            f"{op or method} failed (HTTP {resp.status}): {text[:300]}",
+                            f"{op or method} failed (HTTP {resp.status}): "
+                            f"{mask_dsn(text[:300])}",
                             http_status=resp.status,
                         )
 
@@ -475,7 +486,8 @@ class DelonghiAylaClient:
         if status not in (200, 201):
             self._drop_refused_token(status, headers)
             raise CloudError(
-                f"set_property {property_name} failed (HTTP {status}): {text[:300]}",
+                f"set_property {property_name} failed (HTTP {status}): "
+                f"{mask_dsn(text[:300])}",
                 http_status=status,
             )
 
@@ -500,7 +512,7 @@ class DelonghiAylaClient:
         _LOGGER.debug(
             "Property %s dsn=%s value=%s",
             property_name,
-            dsn,
+            mask_dsn(dsn),
             raw if property_name == APP_ID_PROPERTY else self._value_hint(raw),
         )
         return prop
@@ -519,7 +531,7 @@ class DelonghiAylaClient:
         ).decode("utf-8")
         _LOGGER.info(
             "POST cloud session connect dsn=%s property=%s app_id=%d (0x%08x) payload_len=%d",
-            dsn,
+            mask_dsn(dsn),
             connected_property,
             integration_app_id,
             integration_app_id & 0xFFFFFFFF,

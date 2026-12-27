@@ -18,7 +18,7 @@ from homeassistant.helpers.typing import StateType
 from homeassistant.util import dt as dt_util
 
 from .account import DelonghiConfigEntry
-from .ayla_client import normalize_signed_app_id
+from .ayla_client import mask_dsn, normalize_signed_app_id
 from .const import (
     APP_ID_PROPERTY,
     CONNECTION_STATUS_OPTIONS,
@@ -96,7 +96,7 @@ async def async_setup_entry(
                 _LOGGER.debug(
                     "Skipping counter '%s' for dsn=%s: none of %s present",
                     key,
-                    coord.device.dsn,
+                    mask_dsn(coord.device.dsn),
                     candidates,
                 )
                 continue
@@ -107,7 +107,7 @@ async def async_setup_entry(
                 _LOGGER.debug(
                     "Skipping info sensor '%s' for dsn=%s: none of %s present",
                     key,
-                    coord.device.dsn,
+                    mask_dsn(coord.device.dsn),
                     candidates,
                 )
                 continue
