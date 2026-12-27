@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 import types
 from pathlib import Path
@@ -136,17 +137,60 @@ def test_the_visit_link_matches_the_manifest_documentation():
 
 
 def test_no_platform_points_the_visit_link_at_the_machine():
-    """All three platforms build their own DeviceInfo, so all three can drift.
+    """All platforms share the DeviceInfo of entity.py, so none can drift.
 
-    The machine's IP is still worth having - `lan_ip` feeds the diagnostics - but
+    The machine's IP is still worth having - `lan_ip` feeds the debug log - but
     never as a link a user is invited to click.
     """
-    for filename in ("sensor.py", "binary_sensor.py", "button.py"):
+    source = (COMPONENT_DIR / "entity.py").read_text(encoding="utf-8")
+    assert "configuration_url=PROJECT_URL," in source
+    for filename in (
+        "entity.py", "sensor.py", "binary_sensor.py", "button.py", "switch.py"
+    ):
         source = (COMPONENT_DIR / filename).read_text(encoding="utf-8")
-        assert "configuration_url=PROJECT_URL," in source, filename
         assert "lan_ip" not in source, (
             f"{filename} points the device link back at the machine"
         )
+        assert filename == "entity.py" or "DeviceInfo" not in source, (
+            f"{filename} builds a DeviceInfo of its own"
+        )
+
+
+def test_every_table_row_and_every_translated_entity_has_an_icon():
+    """Home Assistant reads icons from icons.json, not from the const tables.
+
+    The tables keep their icon column because rows are merged from the original
+    project; a new row therefore has to be copied to icons.json as well.
+    """
+    icons = _load_json(COMPONENT_DIR / "icons.json")
+    entities = icons["entity"]
+    for _candidates, key, _friendly, icon in const.COUNTER_SENSORS + const.INFO_SENSORS:
+        assert entities["sensor"][key]["default"] == icon, key
+    for _bev_id, key, _friendly, icon in const.BEVERAGES:
+        assert entities["button"][f"start_{key}"]["default"] == icon, key
+
+    source = _load_json(COMPONENT_DIR / "strings.json")
+    assert {platform: set(keys) for platform, keys in entities.items()} == {
+        platform: set(keys) for platform, keys in source["entity"].items()
+    }
+    assert set(icons["services"]) == set(source["services"])
+
+
+def test_placeholders_are_the_same_in_every_language():
+    """A placeholder lost or misspelt in one language breaks that message there."""
+
+    def _placeholders(value: Any, prefix: str = "") -> dict[str, set[str]]:
+        if isinstance(value, str):
+            return {prefix: set(re.findall(r"{(\w+)}", value))}
+        found: dict[str, set[str]] = {}
+        for key, item in value.items():
+            found.update(_placeholders(item, f"{prefix}.{key}"))
+        return found
+
+    expected = _placeholders(_load_json(COMPONENT_DIR / "strings.json"))
+    for language in _languages():
+        translated = _load_json(TRANSLATIONS_DIR / f"{language}.json")
+        assert _placeholders(translated) == expected, language
 
 
 def test_every_region_is_a_translated_selector_option():

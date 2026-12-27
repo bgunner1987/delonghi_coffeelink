@@ -2277,6 +2277,27 @@ def test_a_monitor_older_than_the_limit_is_stale():
     assert coord.monitor_is_stale is True
 
 
+def test_a_machine_without_keepalive_gets_the_time_it_needs():
+    """An Eletta publishes every 4-5 minutes; that is its rhythm, not silence."""
+
+    def _eletta(age: float):
+        coord = _coord("DL-striker-cb")
+        coord._update_monitor(_aged_monitor_props(age))
+        return coord
+
+    assert _eletta(5 * 60).monitor_is_stale is False
+    assert _eletta(const.MONITOR_MAX_AGE_UNPROMPTED + 60).monitor_is_stale is True
+
+
+def test_a_timestamp_without_time_zone_is_no_evidence_either():
+    """Its age cannot be computed; trying used to break the status sensor."""
+    props = _monitor_props(d302_monitor=SOUL_MONITOR_BLOB)
+    props["d302_monitor"]["data_updated_at"] = "2026-08-12T04:01:46"
+    coord = _polled(props)
+    assert coord.monitor_updated_at is None
+    assert coord.monitor_is_stale is False
+
+
 def test_a_44_hour_old_monitor_is_stale():
     """The real observed case, not a synthetic edge."""
     coord = _polled(_aged_monitor_props(44 * 3600))

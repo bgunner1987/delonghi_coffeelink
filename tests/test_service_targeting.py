@@ -38,18 +38,20 @@ class _StubHomeAssistantError(Exception):
 def _install_stubs() -> None:
     """Just enough of Home Assistant to import the package.
 
-    voluptuous is NOT stubbed, deliberately: it is the real library, so the
+    probatio is NOT stubbed, deliberately: it is the real library, so the
     service schemas built at import time are the real ones and can be exercised
-    below. A stubbed `vol.Schema` returning None would make every schema test
+    below. A stubbed `probatio.Schema` returning None would make every schema test
     tautological - the very failure that let `target:` ship in services.yaml
     while the schema rejected every target key but one.
     """
     core = types.ModuleType("homeassistant.core")
     core.HomeAssistant = object
     core.ServiceCall = object
+    core.callback = lambda func: func
     exceptions = types.ModuleType("homeassistant.exceptions")
     exceptions.HomeAssistantError = _StubHomeAssistantError
-    exceptions.ConfigEntryNotReady = type("ConfigEntryNotReady", (Exception,), {})
+    exceptions.ServiceValidationError = _StubHomeAssistantError
+    exceptions.ConfigEntryAuthFailed = type("ConfigEntryAuthFailed", (Exception,), {})
     storage = types.ModuleType("homeassistant.helpers.storage")
     storage.Store = object
     upd = types.ModuleType("homeassistant.helpers.update_coordinator")
@@ -61,35 +63,36 @@ def _install_stubs() -> None:
     )
     upd.CoordinatorEntity = object
     upd.UpdateFailed = type("UpdateFailed", (Exception,), {})
+    upd.UpdateFailedUnreachable = type(
+        "UpdateFailedUnreachable", (upd.UpdateFailed,), {}
+    )
     ha_const = types.ModuleType("homeassistant.const")
     ha_const.ATTR_AREA_ID = "area_id"
     ha_const.ATTR_DEVICE_ID = "device_id"
     ha_const.ATTR_ENTITY_ID = "entity_id"
     ha_const.ATTR_FLOOR_ID = "floor_id"
     ha_const.ATTR_LABEL_ID = "label_id"
-    ha_const.EntityCategory = types.SimpleNamespace(DIAGNOSTIC="diagnostic")
-    ha_const.Platform = types.SimpleNamespace(
-        SENSOR="sensor", BINARY_SENSOR="binary_sensor", BUTTON="button",
-        SWITCH="switch",
-    )
     config_entries = types.ModuleType("homeassistant.config_entries")
-    config_entries.ConfigEntry = object
+    config_entries.ConfigEntryState = types.SimpleNamespace(LOADED="loaded")
     cv = types.ModuleType("homeassistant.helpers.config_validation")
     cv.string = str
-    # The real helper wraps a scalar; `list` would explode a string into its
-    # characters, which only looked harmless while the schema was never run.
-    cv.ensure_list = lambda value: value if isinstance(value, list) else [value]
     device_registry = types.ModuleType("homeassistant.helpers.device_registry")
     device_registry.DeviceInfo = dict
     device_registry.async_get = lambda hass: hass.device_registry
     entity_registry = types.ModuleType("homeassistant.helpers.entity_registry")
     entity_registry.async_get = lambda hass: hass.entity_registry
-    aiohttp_client = types.ModuleType("homeassistant.helpers.aiohttp_client")
-    aiohttp_client.async_get_clientsession = lambda hass: None
+    area_registry = types.ModuleType("homeassistant.helpers.area_registry")
+    area_registry.async_get = lambda hass: hass.area_registry
+    issue_registry = types.ModuleType("homeassistant.helpers.issue_registry")
+    dt_util = types.ModuleType("homeassistant.util.dt")
+    util = types.ModuleType("homeassistant.util")
+    util.dt = dt_util
     helpers = types.ModuleType("homeassistant.helpers")
     helpers.config_validation = cv
     helpers.device_registry = device_registry
     helpers.entity_registry = entity_registry
+    helpers.area_registry = area_registry
+    helpers.issue_registry = issue_registry
     for name, mod in (
         ("homeassistant", types.ModuleType("homeassistant")),
         ("homeassistant.config_entries", config_entries),
@@ -97,12 +100,15 @@ def _install_stubs() -> None:
         ("homeassistant.core", core),
         ("homeassistant.exceptions", exceptions),
         ("homeassistant.helpers", helpers),
-        ("homeassistant.helpers.aiohttp_client", aiohttp_client),
+        ("homeassistant.helpers.area_registry", area_registry),
+        ("homeassistant.helpers.issue_registry", issue_registry),
         ("homeassistant.helpers.config_validation", cv),
         ("homeassistant.helpers.device_registry", device_registry),
         ("homeassistant.helpers.entity_registry", entity_registry),
         ("homeassistant.helpers.storage", storage),
         ("homeassistant.helpers.update_coordinator", upd),
+        ("homeassistant.util", util),
+        ("homeassistant.util.dt", dt_util),
     ):
         sys.modules[name] = mod
 
@@ -132,7 +138,7 @@ for _name in ("const", "command_builder", "monitor", "catalog", "model_profiles"
         _load(_name, f"{_name}.py")
     except FileNotFoundError:
         pass
-dl = _load("__init__", "__init__.py")
+dl = _load("services", "services.py")
 const = sys.modules[f"{_PKG}.const"]
 
 
@@ -149,9 +155,8 @@ class _FakeCoordinator:
 
     def __init__(self, dsn: str, name: str) -> None:
         self.device = _FakeDevice(dsn, name)
+        self.config_entry = types.SimpleNamespace(entry_id="entry_1")
         self.sent: list[tuple] = []
-        # Read by async_unload_entry to decide whether a session needs closing.
-        self.profile = types.SimpleNamespace(uses_cloud_session=False)
 
     async def async_send_beverage(self, beverage_id: int, action: int) -> None:
         self.sent.append(("beverage", beverage_id, action))
@@ -162,17 +167,25 @@ class _FakeCoordinator:
 
 class _RegistryEntry:
     def __init__(self, identifiers, name=None, name_by_user=None, area_id=None,
-                 device_id=None) -> None:
+                 device_id=None, labels=()) -> None:
         self.identifiers = identifiers
         self.name = name
         self.name_by_user = name_by_user
         self.area_id = area_id
         self.device_id = device_id
+        self.labels = set(labels)
+
+
+class _Devices(dict):
+    """The registry's collection: iterating it gives the devices, not the ids."""
+
+    def __iter__(self):
+        return iter(self.values())
 
 
 class _FakeDeviceRegistry:
     def __init__(self, entries: dict[str, _RegistryEntry]) -> None:
-        self._entries = entries
+        self._entries = _Devices(entries)
         for device_id, entry in entries.items():
             entry.id = device_id
 
@@ -183,10 +196,18 @@ class _FakeDeviceRegistry:
     def async_get(self, device_id: str):
         return self._entries.get(device_id)
 
-    def async_get_device(self, identifiers):
+    def async_get_device_by_identifier(self, identifier, config_entry_id):
         return next(
-            (e for e in self._entries.values() if e.identifiers & identifiers), None
+            (e for e in self._entries.values() if identifier in e.identifiers), None
         )
+
+
+class _FakeAreaRegistry:
+    def __init__(self, *areas) -> None:
+        self._areas = areas
+
+    def async_list_areas(self):
+        return self._areas
 
 
 class _FakeEntityRegistry:
@@ -212,32 +233,30 @@ class _FakeServices:
         self.registrations += 1
         self.handlers[service] = handler
 
-    def has_service(self, domain, service) -> bool:
-        return service in self.handlers
-
-    def async_remove(self, domain, service) -> None:
-        self.handlers.pop(service, None)
-
 
 class _FakeConfigEntries:
-    """Only what async_unload_entry reads: which entries the integration has."""
+    """The config entries of the integration, each holding its machines."""
 
-    def __init__(self, entry_ids: list[str] | None = None) -> None:
-        self.entry_ids = list(entry_ids or [])
+    def __init__(self, entries: dict[str, list] | None = None) -> None:
+        self.entries = {
+            entry_id: types.SimpleNamespace(
+                entry_id=entry_id,
+                state="loaded",
+                runtime_data=types.SimpleNamespace(coordinators=coords),
+            )
+            for entry_id, coords in (entries or {}).items()
+        }
 
     def async_entries(self, domain):
-        return [types.SimpleNamespace(entry_id=eid) for eid in self.entry_ids]
-
-    async def async_unload_platforms(self, entry, platforms):
-        return True
+        return list(self.entries.values())
 
 
 class _FakeHass:
     def __init__(self) -> None:
-        self.data: dict = {}
         self.services = _FakeServices()
         self.device_registry = _FakeDeviceRegistry({})
         self.entity_registry = _FakeEntityRegistry()
+        self.area_registry = _FakeAreaRegistry()
         self.config_entries = _FakeConfigEntries()
 
 
@@ -249,7 +268,6 @@ class _Call:
 def _hass_with(*entries: tuple[str, list[_FakeCoordinator]]) -> _FakeHass:
     """A hass holding the given config entries, each with its own machines."""
     hass = _FakeHass()
-    hass.data[const.DOMAIN] = {entry_id: coords for entry_id, coords in entries}
     registry = {}
     for _entry_id, coords in entries:
         for coord in coords:
@@ -257,7 +275,7 @@ def _hass_with(*entries: tuple[str, list[_FakeCoordinator]]) -> _FakeHass:
                 {(const.DOMAIN, coord.device.dsn)}, name=coord.device.name
             )
     hass.device_registry = _FakeDeviceRegistry(registry)
-    hass.config_entries = _FakeConfigEntries([entry_id for entry_id, _ in entries])
+    hass.config_entries = _FakeConfigEntries(dict(entries))
     return hass
 
 
@@ -373,13 +391,13 @@ def test_machines_of_every_entry_are_reachable():
 
 
 def test_a_machine_added_later_is_seen_without_re_registering():
-    """Reading hass.data at call time is what makes one registration enough."""
+    """Reading the entries at call time is what makes one registration enough."""
     soul, = _machines("PrimaDonna Soul")
     hass = _hass_with(("entry_1", [soul]))
-    dl._register_services(hass)
+    dl.async_setup_services(hass)
 
     eletta = _FakeCoordinator("AC001", "Eletta Explore")
-    hass.data[const.DOMAIN]["entry_2"] = [eletta]
+    hass.config_entries = _FakeConfigEntries({"entry_1": [soul], "entry_2": [eletta]})
     hass.device_registry = _FakeDeviceRegistry(
         {"dev_AC000": _RegistryEntry({(const.DOMAIN, "AC000")}),
          "dev_AC001": _RegistryEntry({(const.DOMAIN, "AC001")})}
@@ -391,7 +409,7 @@ def test_a_machine_added_later_is_seen_without_re_registering():
 # --- the handlers themselves -------------------------------------------------
 
 def _handler(hass, service):
-    dl._register_services(hass)
+    dl.async_setup_services(hass)
     return hass.services.handlers[service]
 
 
@@ -448,7 +466,7 @@ def test_an_untargeted_handler_call_raises_before_anything_is_sent():
 
 def test_the_three_services_are_registered_once():
     hass = _hass_with(("entry_1", _machines("PrimaDonna Soul")))
-    dl._register_services(hass)
+    dl.async_setup_services(hass)
     assert hass.services.registrations == 3
     assert set(hass.services.handlers) == {
         const.SERVICE_START_BEVERAGE,
@@ -459,7 +477,7 @@ def test_the_three_services_are_registered_once():
 
 # --- the schema, exercised for real ------------------------------------------
 #
-# voluptuous is not stubbed in this module, so these run the schemas the
+# probatio is not stubbed in this module, so these run the schemas the
 # integration actually registers. They exist because services.yaml declaring
 # `target:` and the schema accepting only `device_id` is a pair that fails only
 # in production: HA merges the whole target block into `call.data` and validates
@@ -498,11 +516,11 @@ def test_the_target_stays_optional(name, schema, payload):
 
 def test_the_beverage_is_still_validated():
     """Guard the guard: an over-permissive schema would pass everything above."""
-    import voluptuous as vol
+    import probatio
 
-    with pytest.raises(vol.Invalid):
+    with pytest.raises(probatio.Invalid):
         dl.SERVICE_START_SCHEMA({"beverage": "not_a_drink"})
-    with pytest.raises(vol.Invalid):
+    with pytest.raises(probatio.Invalid):
         dl.SERVICE_START_SCHEMA({"device_id": ["abc"]})  # beverage is required
 
 
@@ -565,6 +583,39 @@ def test_an_area_sweeping_in_other_devices_keeps_only_the_machines():
     hass.device_registry.devices["dev_kettle"] = kettle
     targets = dl._resolve_targets(hass, _Call(beverage="espresso", area_id=["kitchen"]))
     assert targets == [soul]
+
+
+def test_a_floor_target_resolves_to_the_machines_in_its_areas():
+    """Accepted by the schema, but it always ended in "matched no machine"."""
+    soul, eletta = _machines("PrimaDonna Soul", "Eletta Explore")
+    hass = _hass_with(("entry_1", [soul, eletta]))
+    hass.area_registry = _FakeAreaRegistry(
+        types.SimpleNamespace(id="kitchen", floor_id="ground", labels=set()),
+        types.SimpleNamespace(id="office", floor_id="upper", labels=set()),
+    )
+    hass.device_registry.devices["dev_AC000"].area_id = "kitchen"
+    hass.device_registry.devices["dev_AC001"].area_id = "office"
+    targets = dl._resolve_targets(hass, _Call(beverage="espresso", floor_id=["ground"]))
+    assert targets == [soul]
+
+
+@pytest.mark.parametrize("labelled", ["device", "entity", "area"])
+def test_a_label_target_resolves_wherever_the_label_sits(labelled):
+    soul, eletta = _machines("PrimaDonna Soul", "Eletta Explore")
+    hass = _hass_with(("entry_1", [soul, eletta]))
+    if labelled == "device":
+        hass.device_registry.devices["dev_AC001"].labels = {"coffee"}
+    elif labelled == "entity":
+        hass.entity_registry = _FakeEntityRegistry(
+            {"button.x": _RegistryEntry(set(), device_id="dev_AC001", labels=["coffee"])}
+        )
+    else:
+        hass.area_registry = _FakeAreaRegistry(
+            types.SimpleNamespace(id="office", floor_id=None, labels={"coffee"})
+        )
+        hass.device_registry.devices["dev_AC001"].area_id = "office"
+    targets = dl._resolve_targets(hass, _Call(beverage="espresso", label_id=["coffee"]))
+    assert targets == [eletta]
 
 
 # --- a machine whose entry is not loaded --------------------------------------
@@ -635,79 +686,17 @@ def test_one_machine_set_up_twice_is_still_one_machine():
     assert dl._resolve_targets(hass, _Call(beverage="espresso")) == dl._all_coordinators(hass)
 
 
-def test_something_that_is_not_a_coordinator_list_is_stepped_over():
-    """hass.data[DOMAIN] is shared ground; a service call must not trip on it."""
+def test_machines_of_an_entry_that_is_not_loaded_take_no_command():
+    """While an entry unloads its coordinators are already shutting down."""
     soul, = _machines("PrimaDonna Soul")
-    hass = _hass_with(("entry_1", [soul]))
-    hass.data[const.DOMAIN]["shared_client"] = object()
+    eletta = _FakeCoordinator("AC001", "Eletta Explore")
+    hass = _hass_with(("entry_1", [soul]), ("entry_2", [eletta]))
+    hass.config_entries.entries["entry_2"].state = "unload_in_progress"
     assert dl._all_coordinators(hass) == [soul]
 
 
-# --- registration lifecycle ---------------------------------------------------
-
-def test_a_second_entry_does_not_register_the_services_again():
-    hass = _hass_with(("entry_1", _machines("PrimaDonna Soul")))
-    dl._register_services(hass)
-    assert hass.services.registrations == 3
-    dl._register_services(hass)
-    assert hass.services.registrations == 3, "the second entry registered again"
-
-
-def test_a_service_that_went_missing_alone_is_restored():
-    """The guard is per service, not "start_beverage exists so all three do"."""
-    hass = _hass_with(("entry_1", _machines("PrimaDonna Soul")))
-    dl._register_services(hass)
-    hass.services.async_remove(const.DOMAIN, const.SERVICE_STOP_BEVERAGE)
-    dl._register_services(hass)
-    assert const.SERVICE_STOP_BEVERAGE in hass.services.handlers
-
-
-def test_removing_one_of_two_entries_leaves_the_services_alone():
-    """Removing them here would take the other entry's machines out of reach."""
-    hass = _hass_with(
-        ("entry_1", _machines("PrimaDonna Soul")),
-        ("entry_2", [_FakeCoordinator("AC001", "Eletta Explore")]),
-    )
-    dl._register_services(hass)
-
-    entry = types.SimpleNamespace(entry_id="entry_1")
-    asyncio.run(dl.async_unload_entry(hass, entry))
-    hass.config_entries = _FakeConfigEntries(["entry_2"])
-    asyncio.run(dl.async_remove_entry(hass, entry))
-
-    assert set(hass.services.handlers) == {
-        const.SERVICE_START_BEVERAGE,
-        const.SERVICE_STOP_BEVERAGE,
-        const.SERVICE_SEND_RAW_COMMAND,
-    }
-
-
-def test_deleting_the_last_entry_removes_the_services():
-    """By async_remove_entry the entry is already out of the registry."""
-    hass = _hass_with(("entry_1", _machines("PrimaDonna Soul")))
-    dl._register_services(hass)
-    entry = types.SimpleNamespace(entry_id="entry_1")
-
-    asyncio.run(dl.async_unload_entry(hass, entry))
-    hass.config_entries = _FakeConfigEntries([])
-    asyncio.run(dl.async_remove_entry(hass, entry))
-
-    assert hass.services.handlers == {}
-
-
-def test_a_reload_of_the_only_entry_keeps_the_services():
-    """A reload unloads then sets up again, and the setup can fail.
-
-    Gating removal on hass.data - which a reload empties - meant that a setup
-    raising ConfigEntryNotReady (a cloud 5xx, an auth flap: routine here) left
-    the services gone for the whole retry backoff. Automations would then fail
-    with "Service not found" instead of the translated machine error they are
-    written against. The entry still exists during a reload, so it is the entry
-    list that decides.
-    """
-    hass = _hass_with(("entry_1", _machines("PrimaDonna Soul")))
-    dl._register_services(hass)
-
-    asyncio.run(dl.async_unload_entry(hass, types.SimpleNamespace(entry_id="entry_1")))
-
-    assert const.SERVICE_START_BEVERAGE in hass.services.handlers
+# Registration and what remains of it when accounts come and go is tested
+# against the real Home Assistant in tests_ha/test_services.py. The services now
+# exist from startup on and are no longer removed with the last account: that is
+# what the quality-scale rule "action-setup" asks for, and it makes the cases
+# that used to stand here (register once, restore, keep on reload) moot.

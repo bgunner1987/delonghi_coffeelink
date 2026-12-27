@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
 import json
 import logging
@@ -76,6 +77,9 @@ class _FakeSession:
         if isinstance(outcome, BaseException):
             raise outcome
         return outcome
+
+    def post(self, url: str, **kwargs):
+        return self.request("POST", url, **kwargs)
 
 
 def _authenticated_client(session):
@@ -356,3 +360,151 @@ def test_read_methods_reject_invalid_response_shapes(
 
     with pytest.raises(ayla_client.CloudError):
         asyncio.run(getattr(client, method_name)(*args))
+
+
+# --- login chain and commands ------------------------------------------------
+
+_LOGIN_OK = {
+    "errorCode": 0,
+    "sessionInfo": {"sessionToken": "st", "sessionSecret": "c2VjcmV0"},
+}
+_JWT_OK = {"errorCode": 0, "id_token": "jwt"}
+_SSO_OK = {"access_token": "at", "expires_in": 3600}
+
+
+def _login(*outcomes: object):
+    session = _FakeSession(
+        *(
+            outcome
+            if isinstance(outcome, (BaseException, _FakeResponse))
+            else _FakeResponse(200, outcome)
+            for outcome in outcomes
+        )
+    )
+    client = ayla_client.DelonghiAylaClient(session, "user@example.com", "secret")
+    asyncio.run(client.async_authenticate())
+    return client, session
+
+
+def test_login_walks_the_whole_chain() -> None:
+    client, session = _login(_LOGIN_OK, _JWT_OK, _SSO_OK)
+    assert client._access_token == "at"
+    assert [url.rsplit("/", 1)[-1] for _, url, _ in session.calls] == [
+        "accounts.login",
+        "accounts.getJWT",
+        "token_sign_in",
+    ]
+    assert session.calls[2][2]["data"]["token"] == "jwt"
+
+
+@pytest.mark.parametrize("step", [0, 1, 2])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        aiohttp.ClientConnectionError("no route"),
+        TimeoutError(),
+        _FakeResponse(200, "<html>Bad Gateway</html>", content_type="text/html"),
+        _FakeResponse(200, ["unexpected"]),
+    ],
+    ids=["network", "timeout", "html", "list"],
+)
+def test_a_broken_login_step_is_a_cloud_error(step: int, failure: object) -> None:
+    """These used to escape raw, so a start without internet was never retried."""
+    outcomes: list[object] = [_LOGIN_OK, _JWT_OK, _SSO_OK]
+    outcomes[step] = failure
+    with pytest.raises(ayla_client.CloudError):
+        _login(*outcomes)
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        ({"errorCode": 0},),
+        ({"errorCode": 0, "sessionInfo": {"sessionToken": "t", "sessionSecret": "x"}},),
+        (_LOGIN_OK, {"errorCode": 0}),
+    ],
+    ids=["no session", "secret is not base64", "no jwt"],
+)
+def test_an_incomplete_login_answer_is_a_cloud_error(outcomes: tuple) -> None:
+    with pytest.raises(ayla_client.CloudError):
+        _login(*outcomes)
+
+
+@pytest.mark.parametrize("code", sorted(ayla_client._GIGYA_CREDENTIAL_ERRORS))
+def test_only_refused_credentials_ask_for_a_new_password(code: int) -> None:
+    with pytest.raises(ayla_client.InvalidCredentialsError):
+        _login({"errorCode": code, "errorMessage": "Invalid LoginID"})
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        ({"errorCode": 403048, "errorMessage": "API rate limit exceeded"},),
+        ({"errorCode": 500001, "errorMessage": "General Server Error"},),
+        (_LOGIN_OK, {"errorCode": 403005, "errorMessage": "Unauthorized user"}),
+        (_LOGIN_OK, _JWT_OK, _FakeResponse(503, "busy")),
+    ],
+)
+def test_other_login_failures_are_not_blamed_on_the_password(outcomes: tuple) -> None:
+    with pytest.raises(ayla_client.AuthError) as err:
+        _login(*outcomes)
+    assert not isinstance(err.value, ayla_client.InvalidCredentialsError)
+
+
+def test_a_missing_access_token_does_not_put_the_other_tokens_in_the_log() -> None:
+    with pytest.raises(ayla_client.AuthError) as err:
+        _login(_LOGIN_OK, _JWT_OK, {"refresh_token": "do-not-log"})
+    assert "refresh_token" in str(err.value)
+    assert "do-not-log" not in str(err.value)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [aiohttp.ServerDisconnectedError(), TimeoutError(), _FakeResponse(504, "late")],
+)
+def test_a_command_is_written_once_and_never_retried(failure: object) -> None:
+    """The answer can be lost after the command arrived; twice is two coffees."""
+    session = _FakeSession(failure)
+    client = _authenticated_client(session)
+    with pytest.raises(ayla_client.CloudError):
+        asyncio.run(client.async_set_property_value("dsn-1", "data_request", "AA=="))
+    assert len(session.calls) == 1
+
+
+def test_a_command_goes_out_unchanged() -> None:
+    session = _FakeSession(_FakeResponse(201, {"datapoint": {}}))
+    client = _authenticated_client(session)
+    asyncio.run(client.async_set_property_value("dsn-1", "data_request", "DQ2D8A=="))
+    _method, url, kwargs = session.calls[0]
+    assert url.endswith("/apiv1/dsns/dsn-1/properties/data_request/datapoints.json")
+    assert kwargs["json"] == {"datapoint": {"value": "DQ2D8A=="}}
+    assert kwargs["headers"] == {"Authorization": "auth_token token"}
+
+
+@pytest.mark.parametrize("call", ["read", "write"])
+def test_a_refused_token_is_not_used_again(call: str) -> None:
+    """A token revoked early used to be kept until its expiry, up to a day."""
+    client = _authenticated_client(_FakeSession(_FakeResponse(401, "expired")))
+    with pytest.raises(ayla_client.CloudError):
+        if call == "read":
+            asyncio.run(client.async_get_devices())
+        else:
+            asyncio.run(client.async_set_property_value("dsn-1", "data_request", "A"))
+    assert client._access_token is None
+
+
+def test_session_registration_carries_time_and_app_id() -> None:
+    session = _FakeSession(_FakeResponse(201, {"datapoint": {}}))
+    client = _authenticated_client(session)
+    with patch.object(ayla_client.time, "time", return_value=1_700_000_000):
+        client._expires_at = 1_700_003_600
+        asyncio.run(client.async_post_cloud_session("dsn-1", "app_device_connected", -2))
+    value = session.calls[0][2]["json"]["datapoint"]["value"]
+    assert base64.b64decode(value).hex() == "6553f100fffffffe"
+
+
+@pytest.mark.parametrize("answer", [{"other": 1}, None, []])
+def test_a_property_answer_without_a_property_is_a_cloud_error(answer: object) -> None:
+    client = _authenticated_client(_FakeSession(_FakeResponse(200, answer)))
+    with pytest.raises(ayla_client.CloudError, match="unexpected response"):
+        asyncio.run(client.async_get_property_resilient("dsn-1", "app_id"))
