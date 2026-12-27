@@ -486,6 +486,17 @@ def test_a_command_goes_out_unchanged() -> None:
     assert kwargs["headers"] == {"Authorization": "auth_token token"}
 
 
+def test_a_late_refusal_of_the_old_token_does_not_cost_the_new_one() -> None:
+    """Another machine's call has logged in again while this one was on its way."""
+    client = _authenticated_client(_FakeSession())
+    client._logged_in_at = time.monotonic()
+    old = client._auth_headers()
+    client._access_token = "new"
+    client._drop_refused_token(401, old)
+    assert client._access_token == "new"
+    asyncio.run(client.async_ensure_auth())
+
+
 @pytest.mark.parametrize("call", ["read", "write"])
 def test_a_refused_token_is_not_used_again(call: str) -> None:
     """A token revoked early used to be kept until its expiry, up to a day."""

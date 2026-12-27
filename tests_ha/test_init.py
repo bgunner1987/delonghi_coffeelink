@@ -275,6 +275,7 @@ async def test_only_a_machine_off_the_account_can_be_deleted_by_hand(
         return (await client.receive_json())["success"]
 
     assert not await _delete()
+    gone = entry.runtime_data.coordinators[1]
     eletta = cloud.devices.pop()
     await _poll(hass, freezer)
     assert await _delete()
@@ -287,6 +288,9 @@ async def test_only_a_machine_off_the_account_can_be_deleted_by_hand(
     assert any(SOUL in request for request in cloud.requests)
     assert not any(ELETTA in request for request in cloud.requests)
     assert len(entry.runtime_data.coordinators) == 1
+    with pytest.raises(HomeAssistantError):
+        await gone.async_send_wake()
+    assert cloud.commands(ELETTA) == []
 
     # Registered again later, it is a new machine.
     cloud.devices.append(eletta)
