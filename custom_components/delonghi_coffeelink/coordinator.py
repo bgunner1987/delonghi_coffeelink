@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import logging
 import time
@@ -97,6 +98,17 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 
+@dataclass
+class _Attempt:
+    """One command that was written, or at least tried, behind a cloud session."""
+
+    kind: str
+    family: str
+    state: str
+    finished: int
+    error: Exception | None
+
+
 class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Periodically fetch device properties from Ayla cloud."""
 
@@ -157,14 +169,13 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._session_cold_task: asyncio.Task[None] | None = None
         self._session_connect_failures = 0
         self._session_retry_not_before = 0.0
-        # Commands currently waiting for a session, by kind ("wake", "standby",
-        # "beverage:01:1", ...). A repeat of a command that is already queued
-        # behind the in-flight connect adds nothing and is not sent twice; a
-        # *different* command is never dropped (see _with_cloud_session).
-        self._session_waiting_kinds: set[str] = set()
-        # The latest request per family of commands that set the same state, so
-        # "on, off, on" during one connect ends with "on" (see _with_cloud_session).
-        self._session_latest_kind: dict[str, str] = {}
+        # The last commands sent behind a session, and the clock their order is
+        # told by. A repeat that was waiting meanwhile is recognised by them and
+        # not sent twice (see _send_behind_session).
+        self._attempts: deque[_Attempt] = deque(maxlen=32)
+        self._command_clock = 0
+        # Set on unload: nothing may reach the machine from here afterwards.
+        self._closed = False
         # Serializes command writes on cloud-session machines, so commands that
         # were queued behind one connect reach the cloud in the order they were
         # issued (wake, then standby - never the other way round).
@@ -215,6 +226,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @override
     async def async_shutdown(self) -> None:
         """Cancel in-flight session work and reset session state on unload."""
+        self._closed = True
         task = self._session_cold_task
         if task and not task.done():
             task.cancel()
@@ -928,8 +940,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._wait_for_connect(task)
         return True
 
-    @staticmethod
-    async def _wait_for_connect(task: asyncio.Task[None]) -> None:
+    async def _wait_for_connect(self, task: asyncio.Task[None]) -> None:
         """Wait for the shared connect without taking it down with the caller.
 
         Not asyncio.shield: since Python 3.14 that logs the failure of a connect
@@ -937,6 +948,10 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         has already reported it.
         """
         await asyncio.wait({task})
+        if task.cancelled():
+            # Ended by the unload, not by the caller: that is a lost command and
+            # has to be reported, not to end an automation without a word.
+            raise self._session_error("cloud_session_failed")
         task.result()
 
     def _session_error(self, key: str, **placeholders: str) -> HomeAssistantError:
@@ -1159,6 +1174,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "cloud_session_backoff", seconds=str(max(1, round(retry_in)))
             )
 
+        self._ensure_open()
         _LOGGER.debug(
             "Scheduling cloud session connect for dsn=%s (confirm timeout=%ds)",
             self.device.dsn,
@@ -1177,11 +1193,12 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self,
         send_fn: Callable[[], Awaitable[None]],
         kind: str,
-        family: str | None = None,
+        family: str = "",
+        state: str = "",
     ) -> None:
         """Send one command; a login or cloud failure becomes a readable error."""
         try:
-            await self._send_behind_session(send_fn, kind, family or kind)
+            await self._send_behind_session(send_fn, kind, family, state)
         except (AuthError, CloudError) as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
@@ -1193,49 +1210,79 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ) from err
 
     async def _send_behind_session(
-        self, send_fn: Callable[[], Awaitable[None]], kind: str, family: str
+        self, send_fn: Callable[[], Awaitable[None]], kind: str, family: str, state: str
     ) -> None:
         """Run ``send_fn`` behind a live cloud session (ECAM models).
 
-        ``kind`` identifies the command ("wake", "standby", ...). While one
-        command of a kind is waiting for the session, a repeat of the same kind
-        just waits for that one; any other command waits for the same connect
-        and is then sent itself, in the order it was issued. A caller that is
-        cancelled before its turn (an automation restarted because the user
-        changed their mind) does not send its stale command.
+        Every command waits for the same connect and is then sent in the order
+        it was issued. A caller that is cancelled before its turn (an automation
+        restarted because the user changed their mind) does not send its stale
+        command.
 
-        ``family`` groups commands that set the same state (wake and standby, or
-        the user profiles). There a repeat is only redundant while it is still
-        the latest wish: "wake, standby, wake" has to end awake.
+        ``kind`` identifies the command ("wake", "standby", ...). A repeat is
+        only sent if the same command has not gone out while it was waiting. That
+        is decided when its turn comes, not when it is issued: the first one may
+        have been cancelled by then, and the repeat is all that is left of it.
+
+        ``family`` and ``state`` say which commands undo each other (wake and
+        standby, starting and stopping a drink, the user profiles). After such a
+        counterpart the same command is a new wish: "wake, standby, wake" has to
+        end awake and "stop, start, stop" stopped.
         """
         if not self.profile.uses_cloud_session or not self.connected_property:
             await send_fn()
             return
 
-        if (
-            kind in self._session_waiting_kinds
-            and self._session_latest_kind.get(family) == kind
-        ):
-            _LOGGER.debug(
-                "%s already queued for dsn=%s; not sending it twice",
-                kind,
-                self.device.dsn,
-            )
-            await self._join_session_cold_task()
-            return
-
-        self._session_waiting_kinds.add(kind)
-        self._session_latest_kind[family] = kind
-        try:
-            await self._ensure_cloud_session()
-            async with self._command_send_lock:
-                # The session handshake can take minutes (CONNECT_CONFIRM_TIMEOUT),
-                # so the reachability checked when the command was issued may no
-                # longer hold. Re-check at the point of writing.
-                self._ensure_machine_reachable()
+        self._command_clock += 1
+        issued = self._command_clock
+        await self._ensure_cloud_session()
+        async with self._command_send_lock:
+            if (sent := self._sent_since(issued, kind, family, state)) is not None:
+                _LOGGER.debug(
+                    "%s was sent for dsn=%s in the meantime; not sending it twice",
+                    kind,
+                    self.device.dsn,
+                )
+                if sent.error is not None:
+                    raise sent.error
+                return
+            self._ensure_open()
+            # The session handshake can take minutes (CONNECT_CONFIRM_TIMEOUT),
+            # so the reachability checked when the command was issued may no
+            # longer hold. Re-check at the point of writing.
+            self._ensure_machine_reachable()
+            # Whether an interrupted write arrived is unknown, so it counts as
+            # tried and failed: a second cup is worse than an error.
+            error: Exception | None = CloudError("cancelled while sending")
+            try:
                 await send_fn()
-        finally:
-            self._session_waiting_kinds.discard(kind)
+                error = None
+            except Exception as err:
+                error = err
+                raise
+            finally:
+                self._command_clock += 1
+                self._attempts.append(
+                    _Attempt(kind, family, state, self._command_clock, error)
+                )
+
+    def _sent_since(
+        self, issued: int, kind: str, family: str, state: str
+    ) -> _Attempt | None:
+        """The same command, if it went out after ``issued`` and still counts."""
+        for attempt in reversed(self._attempts):
+            if attempt.finished < issued:
+                return None
+            if attempt.kind == kind:
+                return attempt
+            if family and attempt.family == family and attempt.state != state:
+                return None
+        return None
+
+    def _ensure_open(self) -> None:
+        """Refuse a command that outlived its config entry or its machine."""
+        if self._closed:
+            raise self._session_error("cloud_session_failed")
 
     # ------------------------------------------------------------------ #
     # Command sniffer
@@ -1526,7 +1573,9 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.client.async_set_property_value(self.device.dsn, prop, value)
             await self.async_request_refresh()
 
-        await self._with_cloud_session(_do, f"beverage:{beverage_id:02x}:{action}")
+        await self._with_cloud_session(
+            _do, f"beverage:{beverage_id:02x}:{action}", "beverage", str(action)
+        )
 
     async def async_send_wake(self) -> None:
         """Send the WAKE / power-on command to bring the machine out of standby."""
@@ -1551,7 +1600,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self.client.async_set_property_value(self.device.dsn, prop, value)
                 await self.async_request_refresh()
 
-            await self._with_cloud_session(_do, "wake", "power")
+            await self._with_cloud_session(_do, "wake", "power", "wake")
             return
 
         async def _do_in_session() -> None:
@@ -1559,7 +1608,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             value = self._wake_command_value()
             await self._send_property_command(value, "WAKE cmd")
 
-        await self._with_cloud_session(_do_in_session, "wake", "power")
+        await self._with_cloud_session(_do_in_session, "wake", "power", "wake")
 
     def _learned_device_signature(self) -> bytes | None:
         """The 4-byte per-device signature carried by learned app frames.
@@ -1601,14 +1650,14 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self.client.async_set_property_value(self.device.dsn, prop, value)
                 await self.async_request_refresh()
 
-            await self._with_cloud_session(_do, "standby", "power")
+            await self._with_cloud_session(_do, "standby", "power", "standby")
             return
 
         async def _do_in_session() -> None:
             value = self._standby_command_value()
             await self._send_property_command(value, "STANDBY cmd")
 
-        await self._with_cloud_session(_do_in_session, "standby", "power")
+        await self._with_cloud_session(_do_in_session, "standby", "power", "standby")
 
     def unknown_profile_error(
         self, requested: object, slots: list[int]
@@ -1683,7 +1732,9 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self.client.async_set_property_value(self.device.dsn, prop, value)
                 await self.async_request_refresh()
 
-            await self._with_cloud_session(_do, f"profile:{profile_id}", "profile")
+            await self._with_cloud_session(
+                _do, f"profile:{profile_id}", "profile", str(profile_id)
+            )
             return
 
         async def _do_in_session() -> None:
@@ -1694,7 +1745,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._send_property_command(value, "PROFILE cmd")
 
         await self._with_cloud_session(
-            _do_in_session, f"profile:{profile_id}", "profile"
+            _do_in_session, f"profile:{profile_id}", "profile", str(profile_id)
         )
 
     async def async_send_raw(self, value: str) -> None:
@@ -1745,12 +1796,12 @@ async def async_send_to_each(
     is re-raised afterwards so the caller still learns something did not go
     through.
     """
-    errors: list[Exception] = []
-    for coord in coordinators:
-        try:
-            await send(coord)
-        except Exception as err:  # noqa: BLE001 - re-raised below, after the fan-out
-            errors.append(err)
+    # Side by side: behind the connect of the first machine, which can take five
+    # minutes, the second one would brew when nobody expects it any more.
+    results = await asyncio.gather(
+        *(send(coord) for coord in coordinators), return_exceptions=True
+    )
+    errors = [result for result in results if isinstance(result, BaseException)]
     if not errors:
         return
     # The first error is re-raised, so Home Assistant already surfaces it; only

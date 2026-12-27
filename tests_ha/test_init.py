@@ -20,6 +20,7 @@ from custom_components.delonghi_coffeelink.const import (
 )
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.setup import async_setup_component
 
@@ -324,5 +325,6 @@ async def test_unloading_ends_a_connect_that_is_still_running(
         assert await hass.config_entries.async_unload(entry.entry_id)
     await asyncio.wait({press, connect})
     assert connect.cancelled()
-    assert press.cancelled()
+    # The caller reads why its command was lost instead of ending without a word.
+    assert isinstance(press.exception(), HomeAssistantError)
     assert cloud.commands(ELETTA) == []

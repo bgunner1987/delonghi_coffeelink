@@ -569,7 +569,7 @@ def test_connect_exception_resets_in_progress_state(monkeypatch):
         assert coord._session_cold_task is None
         assert coord._session_connect_failures == 1
         assert coord._session_retry_not_before > time.monotonic()
-        assert coord._session_waiting_kinds == set()
+        assert not coord._command_send_lock.locked()
 
     asyncio.run(_run())
 
@@ -652,7 +652,8 @@ def test_shutdown_cancels_and_awaits_in_progress_connect(monkeypatch):
         result = await asyncio.gather(caller, return_exceptions=True)
 
         assert connect_task.cancelled()
-        assert isinstance(result[0], asyncio.CancelledError)
+        # The caller was not cancelled itself, so it is told that nothing was sent.
+        assert isinstance(result[0], _StubHomeAssistantError)
         assert coord._session_cold_task is None
         assert coord._session_connect_failures == 0
 
@@ -692,7 +693,7 @@ def test_a_different_command_during_a_connect_is_sent_not_dropped(monkeypatch):
             const.POWER_WAKE_PARAMS.hex(" "),
             const.POWER_STANDBY_PARAMS.hex(" "),
         ]
-        assert coord._session_waiting_kinds == set()
+        assert not coord._command_send_lock.locked()
 
     asyncio.run(_run())
 
@@ -721,7 +722,7 @@ def test_a_cancelled_caller_does_not_send_its_stale_command(monkeypatch):
         assert [_power_params(value) for _d, _p, value in client.writes] == [
             const.POWER_STANDBY_PARAMS.hex(" "),
         ]
-        assert coord._session_waiting_kinds == set()
+        assert not coord._command_send_lock.locked()
 
     asyncio.run(_run())
 
@@ -745,7 +746,7 @@ def test_a_failed_connect_reaches_every_waiting_caller(monkeypatch):
 
         assert all(isinstance(r, _StubHomeAssistantError) for r in results)
         assert client.writes == []
-        assert coord._session_waiting_kinds == set()
+        assert not coord._command_send_lock.locked()
 
     asyncio.run(_run())
 
@@ -777,7 +778,159 @@ def test_the_last_power_request_during_a_connect_wins(monkeypatch):
         assert client.post_calls == 1
         params = [base64.b64decode(value)[4:6].hex() for _, _, value in client.writes]
         assert params == ["0201", "0101", "0201"]
-        assert coord._session_waiting_kinds == set()
+        assert not coord._command_send_lock.locked()
+
+    asyncio.run(_run())
+
+
+def _queue(coord, client, *sends):
+    """Issue commands one after the other while the first one's connect runs."""
+
+    async def _run() -> list:
+        client.release_post.clear()
+        calls = [asyncio.create_task(sends[0]())]
+        await client.post_started.wait()
+        for send in sends[1:]:
+            calls.append(asyncio.create_task(send()))
+            await asyncio.sleep(0)
+        return calls
+
+    return _run()
+
+
+def _brews(client) -> list[tuple[int, int]]:
+    """(beverage, action) of every drink command that reached the machine."""
+    return [tuple(base64.b64decode(value)[4:6]) for _, _, value in client.writes]
+
+
+def test_a_repeat_survives_the_cancellation_of_the_first(monkeypatch):
+    """The automation is cancelled, the button press for the same drink is not.
+
+    The press used to be taken for a repeat and reported as done although the
+    only command that was ever queued had gone with the automation.
+    """
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        client = _SessionClient()
+        coord = _session_coord(client)
+        automation, press = await _queue(
+            coord, client, *[lambda: coord.async_send_beverage(1, 1)] * 2
+        )
+        automation.cancel()
+        client.release_post.set()
+        await press
+        assert _brews(client) == [(1, 1)]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("wanted", "sent"),
+    [
+        # Stopped again after a start: hot water must not keep running.
+        ([(16, 2), (1, 1), (16, 2)], [(16, 2), (1, 1), (16, 2)]),
+        ([(1, 1), (16, 2), (1, 1)], [(1, 1), (16, 2), (1, 1)]),
+        # Another drink in between does not undo the first: one cup of each.
+        ([(1, 1), (2, 1), (1, 1)], [(1, 1), (2, 1)]),
+        ([(1, 1), (1, 1), (1, 1)], [(1, 1)]),
+    ],
+)
+def test_which_drink_commands_survive_a_connect(monkeypatch, wanted, sent):
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        client = _SessionClient()
+        coord = _session_coord(client)
+        calls = await _queue(
+            coord,
+            client,
+            *[lambda c=command: coord.async_send_beverage(*c) for command in wanted],
+        )
+        client.release_post.set()
+        await asyncio.gather(*calls)
+        assert _brews(client) == sent
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_a_write_of_unknown_fate_is_not_repeated(monkeypatch, cancelled):
+    """A timeout does not say whether the machine is brewing: tell, do not retry."""
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        client = _SessionClient()
+        coord = _session_coord(client)
+        attempts = []
+        writing = asyncio.Event()
+
+        async def _write(dsn, prop, value):
+            attempts.append(value)
+            writing.set()
+            if cancelled:
+                await asyncio.Future()
+            raise ac.CloudError("timeout")
+
+        client.async_set_property_value = _write
+        calls = await _queue(
+            coord, client, *[lambda: coord.async_send_beverage(1, 1)] * 2
+        )
+        client.release_post.set()
+        await writing.wait()
+        if cancelled:
+            calls[0].cancel()
+        first, second = await asyncio.gather(*calls, return_exceptions=True)
+        assert len(attempts) == 1
+        assert cancelled is isinstance(first, asyncio.CancelledError)
+        assert second.translation_key == "command_failed"
+
+    asyncio.run(_run())
+
+
+def test_a_queued_command_does_not_outlive_its_entry(monkeypatch):
+    """Unloaded while it waits behind another write: reported, not sent."""
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        client = _SessionClient()
+        coord = _session_coord(client)
+        async with coord._command_send_lock:
+            wake = asyncio.create_task(coord.async_send_wake())
+            while client.app_id == 0 or coord._session_cold_task:
+                await asyncio.sleep(0)
+            await coord.async_shutdown()
+        with pytest.raises(_StubHomeAssistantError) as err:
+            await wake
+        assert err.value.translation_key == "cloud_session_failed"
+        with pytest.raises(_StubHomeAssistantError):
+            await coord.async_send_standby()
+        assert client.post_calls == 1
+        assert client.writes == []
+
+    asyncio.run(_run())
+
+
+def test_one_machine_does_not_wait_for_the_connect_of_another(monkeypatch):
+    """Serving them in turn made the second one brew minutes late."""
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        slow, quick = _SessionClient(), _RecordingClient()
+        slow.release_post.clear()
+        machines = [_session_coord(slow), _coord("DL-millcore", client=quick)]
+        call = asyncio.create_task(
+            coordinator.async_send_to_each(
+                machines, lambda coord: coord.async_send_beverage(1, 1)
+            )
+        )
+        await slow.post_started.wait()
+        await asyncio.sleep(0)
+        assert len(quick.writes) == 1
+        call.cancel()
+        slow.release_post.set()
+        await asyncio.wait({call})
+        assert slow.writes == []
 
     asyncio.run(_run())
 
