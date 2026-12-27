@@ -1,24 +1,35 @@
 """DataUpdateCoordinator for DeLonghi Coffee Link."""
 
-from __future__ import annotations
-
 import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta, timezone
+from contextlib import suppress
+from datetime import datetime, timedelta
 import logging
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any, override
 
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    HomeAssistantError,
+    ServiceValidationError,
+)
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.helpers.update_coordinator import (
+    DataUpdateCoordinator,
+    UpdateFailed,
+    UpdateFailedUnreachable,
+)
+from homeassistant.util import dt as dt_util
 
 from .ayla_client import (
+    AuthError,
     AylaDevice,
     CloudError,
     DelonghiAylaClient,
+    InvalidCredentialsError,
     normalize_signed_app_id,
 )
 from .catalog import (
@@ -31,6 +42,7 @@ from .catalog import (
 )
 from .command_builder import (
     app_id_from_signature,
+    build_and_encode,
     build_profile_encoded,
     build_profile_with_session_tail_encoded,
     build_session_refresh_encoded,
@@ -67,6 +79,7 @@ from .const import (
     INTEGRATION_CLOUD_APP_ID,
     MONITOR_KEEPALIVE_INTERVAL,
     MONITOR_MAX_AGE,
+    MONITOR_MAX_AGE_UNPROMPTED,
     MONITOR_PROPERTY_CANDIDATES,
     REACHABILITY_MAX_AGE,
     RECIPE_STORE_SAVE_DELAY,
@@ -78,26 +91,37 @@ from .const import (
 from .model_profiles import profile_for
 from .monitor import parse_monitor_b64
 
+if TYPE_CHECKING:
+    from .account import DelonghiConfigEntry
+
 _LOGGER = logging.getLogger(__name__)
 
 
 class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Periodically fetch device properties from Ayla cloud."""
 
+    config_entry: DelonghiConfigEntry
+
     def __init__(
         self,
         hass: HomeAssistant,
+        entry: DelonghiConfigEntry,
         client: DelonghiAylaClient,
         device: AylaDevice,
     ) -> None:
+        """Prepare the polling of one machine; nothing is sent yet."""
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=entry,
             name=f"{DOMAIN}_{device.dsn}",
             update_interval=timedelta(seconds=DEFAULT_SCAN_INTERVAL),
         )
         self.client = client
         self.device = device
+        # Told every machine list the poll fetches anyway, so the account notices
+        # machines that come and go without a request of its own.
+        self.on_machines_listed: Callable[[list[AylaDevice]], None] | None = None
         # Per-model behaviour (synthesize vs learn-and-replay). All model-specific
         # differences live in model_profiles.py; this object is the single source.
         self.profile = profile_for(device.oem_model)
@@ -138,14 +162,14 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # behind the in-flight connect adds nothing and is not sent twice; a
         # *different* command is never dropped (see _with_cloud_session).
         self._session_waiting_kinds: set[str] = set()
+        # The latest request per family of commands that set the same state, so
+        # "on, off, on" during one connect ends with "on" (see _with_cloud_session).
+        self._session_latest_kind: dict[str, str] = {}
         # Serializes command writes on cloud-session machines, so commands that
         # were queued behind one connect reach the cloud in the order they were
         # issued (wake, then standby - never the other way round).
         self._command_send_lock = asyncio.Lock()
-        if self.profile.uses_cloud_session:
-            self._last_seen_app_id: int | None = None
-        else:
-            self._session_refresh_task: asyncio.Task[None] | None = None
+        self._last_seen_app_id: int | None = None
         # --- Command sniffer state ---------------------------------------
         # Values WE wrote, so a command echoed back by the cloud is not
         # mis-attributed to the official app. Bounded; only recent writes matter.
@@ -154,8 +178,8 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_cmd_marker: Any = None
         self._last_resp_marker: Any = None
         # Last decoded frames, surfaced via the diagnostic sensor.
-        self.last_captured_command: dict | None = None
-        self.last_machine_response: dict | None = None
+        self.last_captured_command: dict[str, Any] | None = None
+        self.last_machine_response: dict[str, Any] | None = None
         # Eletta (DL-striker-cb) frame replay: the Soul-style fixed recipe is
         # ignored by Eletta machines, which expect a variable-length recipe block
         # (and a different "start" action byte, plus a device signature). Rather
@@ -183,20 +207,19 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # widens the learn gate and feeds the diagnostic dump, and creates no
         # entities. ``None`` until the first poll produces readable blobs.
         self.catalog: dict[str, Any] | None = None
-        self._catalog_fingerprint: tuple | None = None
-        self._store: Store = Store(
+        self._catalog_fingerprint: tuple[Any, ...] | None = None
+        self._store: Store[dict[str, Any]] = Store(
             hass, RECIPE_STORE_VERSION, f"{DOMAIN}_recipes_{device.dsn}"
         )
 
+    @override
     async def async_shutdown(self) -> None:
         """Cancel in-flight session work and reset session state on unload."""
         task = self._session_cold_task
         if task and not task.done():
             task.cancel()
-            try:
+            with suppress(asyncio.CancelledError):
                 await task
-            except asyncio.CancelledError:
-                pass
         self._session_cold_task = None
         self._last_connect_at = 0
         self._reset_session_connect_backoff()
@@ -204,6 +227,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._integration_app_id = self._own_app_id()
         await super().async_shutdown()
 
+    @override
     async def _async_update_data(self) -> dict[str, Any]:
         """Poll the cloud, riding out a short run of transient failures.
 
@@ -220,9 +244,9 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         duly reports every beverage button as "Pressed", twice, on a machine
         nobody touched.
 
-        Deliberately NOT silent: each tolerated failure logs a warning, so a real
-        outage is visible from the first poll rather than only after ~2 min. The
-        first refresh is never tolerated - with no previous data there is nothing
+        Deliberately NOT silent: the first tolerated failure and the recovery are
+        logged, so an outage is visible from the first poll rather than only after
+        ~2 min; the repeats in between are debug. The first refresh is never tolerated - with no previous data there is nothing
         to serve, and setup must fail honestly with ConfigEntryNotReady.
         """
         try:
@@ -233,7 +257,8 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._consecutive_failures <= TRANSIENT_FAILURE_TOLERANCE
                 and self.data is not None
             ):
-                _LOGGER.warning(
+                _LOGGER.log(
+                    logging.INFO if self._consecutive_failures == 1 else logging.DEBUG,
                     "Delonghi poll failed (%d/%d tolerated), serving last known "
                     "data to keep entities available: %s",
                     self._consecutive_failures,
@@ -242,6 +267,9 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
                 return self.data
             raise
+        if 0 < self._consecutive_failures <= TRANSIENT_FAILURE_TOLERANCE:
+            # A longer outage is reported as recovered by the base class.
+            _LOGGER.info("Delonghi poll recovered for dsn=%s", self.device.dsn)
         self._consecutive_failures = 0
         return props
 
@@ -282,16 +310,57 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.device = d
                     self._device_seen_at = time.time()
                     break
+            if self.on_machines_listed is not None:
+                self.on_machines_listed(devices)
             # Ask the machine to publish a fresh monitor blob for the NEXT poll.
             # Done last, and deliberately not before the read above: the machine
             # takes several seconds to answer, so the value it produces is the
             # one this poll's successor will pick up.
             await self._refresh_monitor_session()
-            return props
-        except CloudError as err:
-            raise UpdateFailed(f"Ayla cloud error: {err}") from err
+        except InvalidCredentialsError as err:
+            raise ConfigEntryAuthFailed(
+                translation_domain=DOMAIN, translation_key="invalid_credentials"
+            ) from err
+        except (AuthError, CloudError) as err:
+            raise UpdateFailedUnreachable(
+                translation_domain=DOMAIN,
+                translation_key="cloud_unreachable",
+                translation_placeholders={"error": str(err)},
+            ) from err
+        except UpdateFailed:
+            raise
         except Exception as err:
-            raise UpdateFailed(f"Error fetching Delonghi data: {err}") from err
+            raise UpdateFailed(
+                translation_domain=DOMAIN,
+                translation_key="update_failed",
+                translation_placeholders={"error": repr(err)},
+            ) from err
+        self._update_learn_issue()
+        return props
+
+    @callback
+    def _update_learn_issue(self) -> None:
+        """Ask for the one step only the user can do on learn-and-replay models.
+
+        Such a machine ignores every command that does not carry its own device
+        signature, and that is only known once the official app has sent a
+        command while this integration was watching. Until then every button
+        here looks fine and does nothing.
+        """
+        issue_id = learn_issue_id(self.device.dsn)
+        if not self.profile.learns_from_app or self.uses_device_cloud_app_id:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            return
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            issue_id,
+            config_entry_id=self.config_entry.entry_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="signature_not_learned",
+            translation_placeholders={"name": self.device.name or self.device.dsn},
+        )
 
     async def _refresh_monitor_session(self) -> None:
         """Keep the machine publishing its monitor datapoint (issue #14).
@@ -338,7 +407,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.client.async_set_property_value(
                 self.device.dsn, self.connected_property, value
             )
-        except Exception as err:  # noqa: BLE001 - a missed keepalive must not fail the poll
+        except Exception as err:
             # The rate-limit clock is deliberately NOT advanced here: a failure
             # is retried on the next poll rather than deferred a full interval,
             # which would turn every hiccup into guaranteed silence.
@@ -346,7 +415,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if self._keepalive_failures == 1:
                 _LOGGER.warning(
                     "Monitor session keepalive failed for dsn=%s: %s. Machine "
-                    "Status will freeze on its last value until this recovers.",
+                    "Status will freeze on its last value until this recovers",
                     self.device.dsn,
                     err,
                 )
@@ -428,7 +497,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.device.dsn,
                 catalog_summary(catalog),
             )
-        except Exception:  # noqa: BLE001 - diagnostic must never break the poll
+        except Exception:
             _LOGGER.debug(
                 "Beverage catalogue parse failed; keeping previous", exc_info=True
             )
@@ -484,7 +553,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.monitor_property = name
             self.monitor = monitor
             self.monitor_updated_at = self._published_at(props.get(name))
-        except Exception:  # noqa: BLE001 - diagnostic must not break polling
+        except Exception:
             _LOGGER.debug("Monitor parse failed (non-fatal)", exc_info=True)
             self.monitor = {}
 
@@ -495,16 +564,18 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not isinstance(raw, str) or not raw.strip():
             return None
         try:
-            return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            published = datetime.fromisoformat(raw)
         except ValueError:
             return None
+        # Without a time zone there is no age to compute from it.
+        return published if published.tzinfo else None
 
     @property
     def monitor_age(self) -> float | None:
         """Seconds since the machine last published its monitor blob."""
         if self.monitor_updated_at is None:
             return None
-        return (datetime.now(timezone.utc) - self.monitor_updated_at).total_seconds()
+        return (dt_util.utcnow() - self.monitor_updated_at).total_seconds()
 
     @property
     def monitor_is_stale(self) -> bool:
@@ -514,7 +585,12 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         silence, and inventing staleness would be its own kind of lie.
         """
         age = self.monitor_age
-        return age is not None and age > MONITOR_MAX_AGE
+        limit = (
+            MONITOR_MAX_AGE
+            if self.profile.keeps_monitor_session
+            else MONITOR_MAX_AGE_UNPROMPTED
+        )
+        return age is not None and age > limit
 
     def _detect_property(
         self,
@@ -546,10 +622,13 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.device.dsn,
             )
             return None
-        raise CloudError(
-            f"No known {kind} property found for dsn={self.device.dsn} "
-            f"(oem_model={self.device.oem_model}). Tried {candidates}. "
-            "Please open an issue with debug logs."
+        raise UpdateFailed(
+            translation_domain=DOMAIN,
+            translation_key="no_command_channel",
+            translation_placeholders={
+                "name": self.device.name or self.device.dsn,
+                "model": self.device.oem_model or self.device.model,
+            },
         )
 
     # ------------------------------------------------------------------ #
@@ -593,18 +672,18 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         if not self.reachability_is_current:
             _LOGGER.warning(
-                "dsn=%s was last seen Offline %.0fs ago and the cloud has not been "
+                "Machine dsn=%s was last seen Offline %.0fs ago and the cloud has not been "
                 "reachable since; sending anyway rather than blocking on a stale "
-                "status.",
+                "status",
                 self.device.dsn,
                 time.time() - self._device_seen_at,
             )
             return
-        _LOGGER.warning(
+        _LOGGER.debug(
             "Refusing to send a command: dsn=%s is Offline on the De'Longhi cloud "
             "(last connected: %s). The cloud would accept the write and the machine "
             "would never receive it. Check that the machine is powered at the mains "
-            "and joined to WiFi (Coffee Link app).",
+            "and joined to WiFi (Coffee Link app)",
             self.device.dsn,
             self.device.connected_at or "unknown",
         )
@@ -846,8 +925,19 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         # One cancelled service/button caller must not cancel the shared
         # machine-level connect. Unload cancels the tracked task explicitly.
-        await asyncio.shield(task)
+        await self._wait_for_connect(task)
         return True
+
+    @staticmethod
+    async def _wait_for_connect(task: asyncio.Task[None]) -> None:
+        """Wait for the shared connect without taking it down with the caller.
+
+        Not asyncio.shield: since Python 3.14 that logs the failure of a connect
+        nobody waits for any more as an unhandled error, although _cold_connect
+        has already reported it.
+        """
+        await asyncio.wait({task})
+        task.result()
 
     def _session_error(self, key: str, **placeholders: str) -> HomeAssistantError:
         """A translated, user-visible cloud-session error for this machine."""
@@ -893,7 +983,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
                 self._integration_app_id = self._own_app_id()
                 self._last_connect_at = 0
-        except Exception:  # noqa: BLE001 - diagnostic must not break polling
+        except Exception:
             _LOGGER.debug("Session parse failed (non-fatal)", exc_info=True)
 
     def _revert_foreign_app_id_if_session_clear(self, app_id: int | None) -> None:
@@ -1003,12 +1093,15 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             f"Cloud session connect timed out after "
                             f"{CONNECT_CONFIRM_TIMEOUT}s; command not sent"
                         )
-                        raise self._session_error("cloud_session_failed")
+                        # Recorded above with its own reason, so not via the handler.
+                        raise self._session_error(  # noqa: TRY301
+                            "cloud_session_failed"
+                        )
                     self._last_connect_at = time.time()
             self._reset_session_connect_backoff()
         except HomeAssistantError, asyncio.CancelledError:
             raise
-        except Exception as err:  # noqa: BLE001 - never send after connect failure
+        except Exception as err:
             self._record_session_connect_failure(
                 "Cloud session connect failed; command not sent", exc_info=True
             )
@@ -1075,11 +1168,32 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._cold_connect(),
             "delonghi cloud session cold connect",
         )
+        # Marks a failure as seen even if every caller has been cancelled by then.
+        task.add_done_callback(lambda done: done.cancelled() or done.exception())
         self._session_cold_task = task
-        await asyncio.shield(task)
+        await self._wait_for_connect(task)
 
     async def _with_cloud_session(
-        self, send_fn: Callable[[], Awaitable[None]], kind: str = "command"
+        self,
+        send_fn: Callable[[], Awaitable[None]],
+        kind: str,
+        family: str | None = None,
+    ) -> None:
+        """Send one command; a login or cloud failure becomes a readable error."""
+        try:
+            await self._send_behind_session(send_fn, kind, family or kind)
+        except (AuthError, CloudError) as err:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="command_failed",
+                translation_placeholders={
+                    "name": self.device.name or self.device.dsn,
+                    "error": str(err),
+                },
+            ) from err
+
+    async def _send_behind_session(
+        self, send_fn: Callable[[], Awaitable[None]], kind: str, family: str
     ) -> None:
         """Run ``send_fn`` behind a live cloud session (ECAM models).
 
@@ -1089,12 +1203,19 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         and is then sent itself, in the order it was issued. A caller that is
         cancelled before its turn (an automation restarted because the user
         changed their mind) does not send its stale command.
+
+        ``family`` groups commands that set the same state (wake and standby, or
+        the user profiles). There a repeat is only redundant while it is still
+        the latest wish: "wake, standby, wake" has to end awake.
         """
         if not self.profile.uses_cloud_session or not self.connected_property:
             await send_fn()
             return
 
-        if kind in self._session_waiting_kinds:
+        if (
+            kind in self._session_waiting_kinds
+            and self._session_latest_kind.get(family) == kind
+        ):
             _LOGGER.debug(
                 "%s already queued for dsn=%s; not sending it twice",
                 kind,
@@ -1104,6 +1225,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
 
         self._session_waiting_kinds.add(kind)
+        self._session_latest_kind[family] = kind
         try:
             await self._ensure_cloud_session()
             async with self._command_send_lock:
@@ -1132,7 +1254,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._capture_channel(props, self.command_property, channel="command")
             if self.response_property:
                 self._capture_channel(props, self.response_property, channel="response")
-        except Exception:  # noqa: BLE001 - diagnostic must not break polling
+        except Exception:
             _LOGGER.debug("Command sniffer failed (non-fatal)", exc_info=True)
 
     def _capture_channel(
@@ -1213,7 +1335,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         try:
             data = await self._store.async_load()
-        except Exception:  # noqa: BLE001 - persistence must not block setup
+        except Exception:
             _LOGGER.debug("Could not load learned recipes (non-fatal)", exc_info=True)
             return
         if not data:
@@ -1234,14 +1356,14 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ):
                     _LOGGER.warning(
                         "Discarding persisted wake frame (integrity check failed): %s. "
-                        "Power the machine on once from the official app to re-learn it.",
+                        "Power the machine on once from the official app to re-learn it",
                         self.learned_wake_frame,
                     )
                     self.learned_wake_frame = None
             elif not is_wake_power_frame(decode_command(self.learned_wake_frame)):
                 _LOGGER.warning(
                     "Discarding persisted wake frame (not a real power-on): %s. "
-                    "Power the machine on once from the official app to re-learn it.",
+                    "Power the machine on once from the official app to re-learn it",
                     self.learned_wake_frame,
                 )
                 self.learned_wake_frame = None
@@ -1267,7 +1389,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Sends nothing to the machine.
         """
         if not self.data:
-            _LOGGER.warning("Recipe dump requested but no data fetched yet.")
+            _LOGGER.warning("Recipe dump requested but no data fetched yet")
             return
         lines = recipe_dump_lines(self.data)
         _LOGGER.warning(
@@ -1279,13 +1401,13 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "\n".join(lines),
         )
 
-    def _learned_storage_data(self) -> dict:
+    def _learned_storage_data(self) -> dict[str, Any]:
         """Callback for the debounced Store save."""
         return serialize_learned_frames(
             self.learned_start_frames, self.learned_stop_frames, self.learned_wake_frame
         )
 
-    def _maybe_learn_frame(self, decoded: dict) -> None:
+    def _maybe_learn_frame(self, decoded: dict[str, Any]) -> None:
         """Learn the exact frame the official app sent for a beverage.
 
         Models that ``learns_from_app`` ignore the Soul-style fixed recipe;
@@ -1363,8 +1485,6 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_send_beverage(self, beverage_id: int, action: int) -> None:
         """Build + send a beverage command via the resolved command property."""
-        from .command_builder import build_and_encode
-
         self._ensure_machine_reachable()
 
         async def _do() -> None:
@@ -1381,7 +1501,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "No learned %s frame for beverage 0x%02x yet (%s). Trigger this "
                     "drink once from the official Coffee Link app so Home Assistant "
                     "can capture and replay its exact bytes. Sending a best-effort "
-                    "frame meanwhile (the machine will likely ignore it).",
+                    "frame meanwhile (the machine will likely ignore it)",
                     "stop" if action == ACTION_STOP else "start",
                     beverage_id,
                     self.profile.label,
@@ -1422,7 +1542,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         "from the official Coffee Link app so Home Assistant can capture "
                         "and replay it. Sending a best-effort synthesized wake meanwhile "
                         "(the machine will likely ignore it - it lacks the device "
-                        "signature the app appends).",
+                        "signature the app appends)",
                         self.profile.label,
                     )
                 self._record_sent(value)
@@ -1431,19 +1551,21 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self.client.async_set_property_value(self.device.dsn, prop, value)
                 await self.async_request_refresh()
 
-            await self._with_cloud_session(_do, "wake")
+            await self._with_cloud_session(_do, "wake", "power")
             return
 
-        async def _do() -> None:
+        async def _do_in_session() -> None:
             await self._maybe_send_session_refresh()
             value = self._wake_command_value()
             await self._send_property_command(value, "WAKE cmd")
 
-        await self._with_cloud_session(_do, "wake")
+        await self._with_cloud_session(_do_in_session, "wake", "power")
 
     def _learned_device_signature(self) -> bytes | None:
-        """The 4-byte per-device signature carried by learned app frames (the
-        wake frame first, else any learned beverage frame)."""
+        """The 4-byte per-device signature carried by learned app frames.
+
+        The wake frame first, else any learned beverage frame.
+        """
         return first_device_signature(
             (
                 self.learned_wake_frame,
@@ -1470,7 +1592,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         "No learned frame for this %s yet, so the standby command is "
                         "sent without the device signature and the machine may ignore "
                         "it. Trigger any command once from the official Coffee Link "
-                        "app (e.g. power-on) so Home Assistant can learn the signature.",
+                        "app (e.g. power-on) so Home Assistant can learn the signature",
                         self.profile.label,
                     )
                 self._record_sent(value)
@@ -1479,20 +1601,20 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self.client.async_set_property_value(self.device.dsn, prop, value)
                 await self.async_request_refresh()
 
-            await self._with_cloud_session(_do, "standby")
+            await self._with_cloud_session(_do, "standby", "power")
             return
 
-        async def _do() -> None:
+        async def _do_in_session() -> None:
             value = self._standby_command_value()
             await self._send_property_command(value, "STANDBY cmd")
 
-        await self._with_cloud_session(_do, "standby")
+        await self._with_cloud_session(_do_in_session, "standby", "power")
 
     def unknown_profile_error(
         self, requested: object, slots: list[int]
     ) -> HomeAssistantError:
         """The error for a profile the machine does not offer, for any caller."""
-        return HomeAssistantError(
+        return ServiceValidationError(
             translation_domain=DOMAIN,
             translation_key="unknown_profile",
             translation_placeholders={
@@ -1545,7 +1667,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             "No learned frame for this %s yet, so the profile command is "
                             "sent without the device signature and the machine may ignore "
                             "it. Trigger any command once from the official Coffee Link "
-                            "app (e.g. power-on) so Home Assistant can learn the signature.",
+                            "app (e.g. power-on) so Home Assistant can learn the signature",
                             self.profile.label,
                         )
                 except ValueError as err:
@@ -1561,17 +1683,19 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self.client.async_set_property_value(self.device.dsn, prop, value)
                 await self.async_request_refresh()
 
-            await self._with_cloud_session(_do)
+            await self._with_cloud_session(_do, f"profile:{profile_id}", "profile")
             return
 
-        async def _do() -> None:
+        async def _do_in_session() -> None:
             try:
                 value = self._profile_command_value(profile_id, ts)
             except ValueError as err:
                 raise self.unknown_profile_error(profile_id, slots) from err
             await self._send_property_command(value, "PROFILE cmd")
 
-        await self._with_cloud_session(_do)
+        await self._with_cloud_session(
+            _do_in_session, f"profile:{profile_id}", "profile"
+        )
 
     async def async_send_raw(self, value: str) -> None:
         """Send a raw base64 command on the resolved command channel (advanced).
@@ -1585,7 +1709,7 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.warning(
                 "Sending a raw command to dsn=%s while the cloud reports it Offline "
                 "(last connected: %s). The cloud will accept the write and the "
-                "machine will most likely never receive it.",
+                "machine will most likely never receive it",
                 self.device.dsn,
                 self.device.connected_at or "unknown",
             )
@@ -1598,6 +1722,11 @@ class DelonghiCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.async_request_refresh()
 
         await self._with_cloud_session(_do, f"raw:{value}")
+
+
+def learn_issue_id(dsn: str) -> str:
+    """Repair issue asking to use the official app once with this machine."""
+    return f"signature_not_learned_{dsn}"
 
 
 async def async_send_to_each(
@@ -1626,6 +1755,6 @@ async def async_send_to_each(
         return
     # The first error is re-raised, so Home Assistant already surfaces it; only
     # the ones it would hide are worth a log line of their own.
-    for err in errors[1:]:
-        _LOGGER.warning("A further machine did not get the command: %s", err)
+    for error in errors[1:]:
+        _LOGGER.warning("A further machine did not get the command: %s", error)
     raise errors[0]

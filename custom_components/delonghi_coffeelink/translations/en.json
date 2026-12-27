@@ -10,6 +10,30 @@
           "region": "Region"
         },
         "data_description": {
+          "email": "The e-mail address of your Coffee Link account.",
+          "password": "The password of your Coffee Link account.",
+          "region": "Where your Coffee Link account was created. Pick North America for an account opened in the US or Canada."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Sign in again",
+        "description": "The De'Longhi cloud no longer accepts the stored login for {email}. Enter the current password of this account.",
+        "data": {
+          "password": "Password"
+        },
+        "data_description": {
+          "password": "The password of your Coffee Link account."
+        }
+      },
+      "reconfigure": {
+        "title": "Change login or region",
+        "description": "Change the password or the region of the account {email}. To use a different account, add it as a new entry.",
+        "data": {
+          "password": "Password",
+          "region": "Region"
+        },
+        "data_description": {
+          "password": "The password of your Coffee Link account.",
           "region": "Where your Coffee Link account was created. Pick North America for an account opened in the US or Canada."
         }
       }
@@ -375,6 +399,33 @@
     },
     "unknown_profile": {
       "message": "{name} has no user profile {profile}. Profiles this machine exposes: {known}."
+    },
+    "invalid_credentials": {
+      "message": "The De'Longhi cloud refused the e-mail address or password of this account. Sign in again."
+    },
+    "cloud_unreachable": {
+      "message": "The De'Longhi cloud cannot be reached or does not answer properly: {error}"
+    },
+    "no_devices": {
+      "message": "The De'Longhi cloud lists no machine on this account in the selected region."
+    },
+    "update_failed": {
+      "message": "Unexpected error while reading the machine: {error}"
+    },
+    "no_command_channel": {
+      "message": "{name} (model {model}) offers no known command channel, so this integration does not support it yet. Please report the model with debug logs."
+    },
+    "command_failed": {
+      "message": "The command for {name} did not go through: {error}"
+    },
+    "invalid_base64": {
+      "message": "The command is not valid base64, so nothing was sent."
+    }
+  },
+  "issues": {
+    "signature_not_learned": {
+      "title": "{name} does not accept commands yet",
+      "description": "Home Assistant does not know the signature of {name} yet, and the machine ignores every command without it.\n\nStart one drink or switch the machine on once in the official Coffee Link app while Home Assistant is running, then close the app. Home Assistant picks the signature up within about a minute and this message disappears by itself."
     }
   }
 }

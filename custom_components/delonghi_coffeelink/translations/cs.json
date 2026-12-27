@@ -10,6 +10,30 @@
           "region": "Region"
         },
         "data_description": {
+          "email": "E-mailová adresa vašeho účtu Coffee Link.",
+          "password": "Heslo k vašemu účtu Coffee Link.",
+          "region": "Kde byl váš účet Coffee Link vytvořen. Pro účet z USA nebo Kanady zvolte Severní Ameriku."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Přihlásit se znovu",
+        "description": "Cloud De'Longhi už nepřijímá uložené přihlašovací údaje pro {email}. Zadejte aktuální heslo k tomuto účtu.",
+        "data": {
+          "password": "Heslo"
+        },
+        "data_description": {
+          "password": "Heslo k vašemu účtu Coffee Link."
+        }
+      },
+      "reconfigure": {
+        "title": "Změnit přihlášení nebo region",
+        "description": "Změňte heslo nebo region účtu {email}. Jiný účet přidejte jako novou položku.",
+        "data": {
+          "password": "Heslo",
+          "region": "Region"
+        },
+        "data_description": {
+          "password": "Heslo k vašemu účtu Coffee Link.",
           "region": "Kde byl váš účet Coffee Link vytvořen. Pro účet z USA nebo Kanady zvolte Severní Ameriku."
         }
       }
@@ -222,6 +246,33 @@
     },
     "unknown_profile": {
       "message": "{name} nemá uživatelský profil {profile}. Profily, které tento kávovar nabízí: {known}."
+    },
+    "invalid_credentials": {
+      "message": "Cloud De'Longhi odmítl e-mail nebo heslo tohoto účtu. Přihlaste se znovu."
+    },
+    "cloud_unreachable": {
+      "message": "Cloud De'Longhi není dostupný nebo neodpovídá správně: {error}"
+    },
+    "no_devices": {
+      "message": "Cloud De'Longhi neuvádí na tomto účtu ve zvoleném regionu žádný kávovar."
+    },
+    "update_failed": {
+      "message": "Neočekávaná chyba při čtení kávovaru: {error}"
+    },
+    "no_command_channel": {
+      "message": "{name} (model {model}) nenabízí žádný známý kanál pro příkazy, proto jej tato integrace zatím nepodporuje. Nahlaste prosím model spolu s ladicími protokoly."
+    },
+    "command_failed": {
+      "message": "Příkaz pro {name} se nepodařilo odeslat: {error}"
+    },
+    "invalid_base64": {
+      "message": "Příkaz není platný base64, proto nebylo nic odesláno."
+    }
+  },
+  "issues": {
+    "signature_not_learned": {
+      "title": "{name} zatím nepřijímá příkazy",
+      "description": "Home Assistant zatím nezná podpis kávovaru {name} a bez něj kávovar každý příkaz ignoruje.\n\nZatímco Home Assistant běží, připravte jednou nápoj nebo kávovar jednou zapněte v oficiální aplikaci Coffee Link a poté aplikaci zavřete. Home Assistant podpis převezme přibližně do minuty a tato zpráva sama zmizí."
     }
   }
 }

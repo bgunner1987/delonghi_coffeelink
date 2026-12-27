@@ -23,8 +23,6 @@ All helpers are pure and never raise - a malformed blob returns
 ``{"error": ...}`` so the poll loop is never at risk.
 """
 
-from __future__ import annotations
-
 import base64
 import binascii
 import logging
@@ -108,7 +106,7 @@ def parse_monitor_b64(value_b64: str) -> dict[str, Any]:
             result["switches"] = fields["switches"]
         if "alarms" in fields:
             result["alarms"] = fields["alarms"]
-        return result
     except (ValueError, binascii.Error) as err:
         _LOGGER.debug("Failed to parse monitor blob: %s", err)
         return {"error": str(err)}
+    return result

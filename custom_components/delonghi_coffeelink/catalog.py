@@ -77,8 +77,6 @@ is missing:
   from every one of them and still be brewed daily.
 """
 
-from __future__ import annotations
-
 import base64
 import binascii
 from collections.abc import Iterator
@@ -195,7 +193,7 @@ def blob_family(value: Any) -> bytes | None:
     return bytes(raw[2:4]) if raw[0] == BLOB_PREFIX else None
 
 
-def catalog_fingerprint(props: dict) -> tuple:
+def catalog_fingerprint(props: dict[str, Any]) -> tuple[tuple[str, str], ...]:
     """A change-detection key over the catalogue datapoints, and only those.
 
     Cheap enough to run on every poll, and deliberately narrow. Two things go
@@ -214,11 +212,11 @@ def catalog_fingerprint(props: dict) -> tuple:
         for name in sorted(props)
         for prop in (props.get(name),)
         for value in (prop.get("value") if isinstance(prop, dict) else prop,)
-        if blob_family(value) in FAMILY_LABELS
+        if isinstance(value, str) and blob_family(value) in FAMILY_LABELS
     )
 
 
-def decode_blob(value: Any) -> dict | None:
+def decode_blob(value: Any) -> dict[str, Any] | None:
     """Classify one datapoint value as a machine blob, or ``None`` if it is not.
 
     Returns a dict describing what could be established, never raising. Three
@@ -362,7 +360,7 @@ def decode_slot_names(payload: bytes) -> dict[int, str]:
     return {slot: name for slot, name in decode_slot_cells(payload).items() if name}
 
 
-def iter_blobs(props: dict) -> Iterator[tuple[str, dict]]:
+def iter_blobs(props: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
     """Yield ``(property_name, decoded_blob)`` for every machine blob in ``props``.
 
     Property names are carried through as labels only - the blob header, never
@@ -376,7 +374,7 @@ def iter_blobs(props: dict) -> Iterator[tuple[str, dict]]:
             yield name, blob
 
 
-def _new_entry(bev_id: int) -> dict:
+def _new_entry(bev_id: int) -> dict[str, Any]:
     if bev_id in CUSTOM_SLOT_IDS:
         kind = "custom"
     elif bev_id in BEAN_SYSTEM_IDS:
@@ -414,19 +412,19 @@ def _slot_is_defined(params: dict[int, int]) -> bool:
     return any(params.get(tag) for tag in (TAG_COFFEE_ML, TAG_MILK, TAG_WATER_ML))
 
 
-def build_catalog(props: dict) -> dict:
+def build_catalog(props: dict[str, Any]) -> dict[str, Any]:
     """Build the machine's beverage catalogue from its polled properties.
 
     Pure function of ``props``: no I/O, no network, no new protocol traffic. The
     caller decides what to do with it; nothing here creates or removes entities.
     """
-    beverages: dict[int, dict] = {}
+    beverages: dict[int, dict[str, Any]] = {}
     priority: dict[int, list[int]] = {}
     names: dict[str, dict[int, str]] = {"profiles": {}, "custom": {}, "beans": {}}
     # Slots the machine gave a name cell to - its own word on which profiles
     # exist, independent of what the cell says. See decode_slot_cells.
     profile_slots: set[int] = set()
-    stats = {
+    stats: dict[str, Any] = {
         "blobs": 0,
         "crc_ok": 0,
         "crc_failed": 0,
@@ -436,7 +434,7 @@ def build_catalog(props: dict) -> dict:
         "families": {},
     }
 
-    def entry(bev_id: int) -> dict:
+    def entry(bev_id: int) -> dict[str, Any]:
         return beverages.setdefault(bev_id, _new_entry(bev_id))
 
     for name, blob in iter_blobs(props):
@@ -527,7 +525,9 @@ def build_catalog(props: dict) -> dict:
     }
 
 
-def _apply_priority(beverages: dict[int, dict], priority: dict[int, list[int]]) -> None:
+def _apply_priority(
+    beverages: dict[int, dict[str, Any]], priority: dict[int, list[int]]
+) -> None:
     """Record which drinks appear in each profile's ordered short list.
 
     ``in_priority_list`` says exactly that and nothing more. It is not an
@@ -550,7 +550,7 @@ def _apply_priority(beverages: dict[int, dict], priority: dict[int, list[int]]) 
         item["in_priority_list"] = item["id"] in listed
 
 
-def _finalize(item: dict) -> None:
+def _finalize(item: dict[str, Any]) -> None:
     """Derive the customisation signals once all blobs have been folded in."""
     profiles = item["profiles"]
     if item["kind"] == "custom" and profiles:
@@ -574,7 +574,7 @@ def _finalize(item: dict) -> None:
         item["off_default"] = off_default
 
 
-def catalog_beverage_ids(catalog: dict | None) -> set[int]:
+def catalog_beverage_ids(catalog: dict[str, Any] | None) -> set[int]:
     """Every beverage id the machine declared, whatever its kind.
 
     Used to widen the learn gate: a frame the official app sent for a drink the
@@ -587,7 +587,7 @@ def catalog_beverage_ids(catalog: dict | None) -> set[int]:
     return {bev_id for bev_id, item in beverages.items() if item["declared"]}
 
 
-def catalog_profile_slots(catalog: dict | None) -> list[int]:
+def catalog_profile_slots(catalog: dict[str, Any] | None) -> list[int]:
     """Every user-profile slot the machine mentioned, sorted.
 
     The union of three independent witnesses - a profile name blob
@@ -607,7 +607,7 @@ def catalog_profile_slots(catalog: dict | None) -> list[int]:
     return sorted(slots)
 
 
-def catalog_profile_labels(catalog: dict | None) -> dict[int, str]:
+def catalog_profile_labels(catalog: dict[str, Any] | None) -> dict[int, str]:
     """A display label per profile slot the machine actually offers, unique.
 
     Which slots: the ones the machine gave a name cell to (``profile_slots``),
@@ -643,7 +643,7 @@ def catalog_profile_labels(catalog: dict | None) -> dict[int, str]:
     }
 
 
-def catalog_summary(catalog: dict | None) -> str:
+def catalog_summary(catalog: dict[str, Any] | None) -> str:
     """One-line summary for the diagnostic log."""
     if not catalog or catalog.get("source") == "empty":
         return "no machine catalogue (no readable recipe blobs)"

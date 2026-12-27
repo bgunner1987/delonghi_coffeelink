@@ -1,11 +1,10 @@
 """Binary command builder for DeLonghi Coffee Link (Ayla transport)."""
 
-from __future__ import annotations
-
 import base64
 import binascii
 from collections.abc import Iterable
 import time
+from typing import Any
 
 from .const import (
     ACTIVE_PROFILE_PROPERTY,
@@ -59,8 +58,7 @@ def build_beverage_command(
     params: bytes = DEFAULT_RECIPE_PARAMS,
     timestamp: int | None = None,
 ) -> bytes:
-    """
-    Build a raw binary beverage start/stop command.
+    """Build a raw binary beverage start/stop command.
 
     beverage_id: 1 byte (see BEVERAGES in const.py)
     action: 0x01 (start) or 0x02 (stop)
@@ -121,14 +119,14 @@ def build_eletta_beverage_command(
 
 def serialize_learned_frames(
     start: dict[int, str], stop: dict[int, str], wake: str | None = None
-) -> dict:
+) -> dict[str, Any]:
     """Serialize the learned Eletta frames for persistence (HA Store / JSON).
 
     Beverage ids become hex strings (JSON keys must be strings); values are the
     captured base64 frames, replayed as-is later with a fresh timestamp. The
     optional power-on (``wake``) frame is a single captured frame.
     """
-    data: dict = {
+    data: dict[str, Any] = {
         "start": {f"0x{bev:02x}": frame for bev, frame in start.items()},
         "stop": {f"0x{bev:02x}": frame for bev, frame in stop.items()},
     }
@@ -138,7 +136,7 @@ def serialize_learned_frames(
 
 
 def deserialize_learned_frames(
-    data: dict | None,
+    data: dict[str, Any] | None,
 ) -> tuple[dict[int, str], dict[int, str], str | None]:
     """Inverse of :func:`serialize_learned_frames`; tolerant of missing/odd data."""
 
@@ -204,7 +202,7 @@ def _render_blob(name: str, raw: bytes) -> str:
     return f"{name} [family {family.hex()}] = {raw.hex(' ')}"
 
 
-def recipe_dump_lines(props: dict) -> list[str]:
+def recipe_dump_lines(props: dict[str, Any]) -> list[str]:
     """Render the machine's stored recipe datapoints for a read-only diagnostic.
 
     Selection is by *blob family*, not by property name. The name-based filter
@@ -283,8 +281,7 @@ def build_and_encode(
 def build_power_command(
     params: bytes, timestamp: int | None = None, signature: bytes | None = None
 ) -> bytes:
-    """
-    Build a power-family command (0x84 0x0f): wake, standby, ...
+    """Build a power-family command (0x84 0x0f): wake, standby, ...
 
     Frame: 0d 07 84 0f <params 2B> <crc16> <timestamp> [<device signature 4B>]
     Length byte = 0x07, payload before CRC = 6 bytes. The optional 4-byte
@@ -323,6 +320,7 @@ def build_wake_with_session_tail(app_id: int, timestamp: int | None = None) -> b
 
 
 def build_wake_with_session_tail_encoded(app_id: int) -> str:
+    """Return the wake frame carrying the cloud session id."""
     return encode_command(build_wake_with_session_tail(app_id))
 
 
@@ -334,6 +332,7 @@ def build_standby_with_session_tail(app_id: int, timestamp: int | None = None) -
 
 
 def build_standby_with_session_tail_encoded(app_id: int) -> str:
+    """Return the standby frame carrying the cloud session id."""
     return encode_command(build_standby_with_session_tail(app_id))
 
 
@@ -345,6 +344,7 @@ def build_session_refresh_command(app_id: int, timestamp: int | None = None) -> 
 
 
 def build_session_refresh_encoded(app_id: int) -> str:
+    """Return the frame that nudges a machine in deep standby before a wake."""
     return encode_command(build_session_refresh_command(app_id))
 
 
@@ -384,8 +384,7 @@ def build_standby_encoded(signature: bytes | None = None) -> str:
 def build_profile_command(
     profile_id: int, timestamp: int | None = None, signature: bytes | None = None
 ) -> bytes:
-    """
-    Build the "switch active user profile" command (0xa9 0xf0).
+    """Build the "switch active user profile" command (0xa9 0xf0).
 
     Frame: 0d 06 a9 f0 <profile> <crc16> <timestamp> [<device signature 4B>]
     Length byte = 0x06: frame size through the CRC (7 bytes) minus the start
@@ -437,7 +436,7 @@ def build_profile_with_session_tail_encoded(
     return build_profile_encoded(profile_id, timestamp=timestamp, signature=tail)
 
 
-def parse_profile_response(value: str | bytes | None) -> dict | None:
+def parse_profile_response(value: str | bytes | None) -> dict[str, Any] | None:
     """Parse the machine's answer to a profile switch, or ``None``.
 
     Reply frame: ``d0 07 a9 f0 <profile> <status> <crc16> [<unix ts 4B>]``.
@@ -531,7 +530,7 @@ def app_id_from_signature(signature: bytes | None) -> int | None:
 
 
 def learnable_beverage_id(
-    decoded: dict, known_ids: Iterable[int] | None = None
+    decoded: dict[str, Any], known_ids: Iterable[int] | None = None
 ) -> int | None:
     """Beverage id to learn from a captured app frame, or ``None`` to skip it.
 
@@ -568,7 +567,7 @@ def learnable_beverage_id(
     return bev_id if known_ids is not None and bev_id in set(known_ids) else None
 
 
-def is_wake_power_frame(decoded: dict) -> bool:
+def is_wake_power_frame(decoded: dict[str, Any]) -> bool:
     """True if a decoded frame is a real wake/power-on command (params 02 01).
 
     The app also emits 0x84 0x0f frames that are NOT a power-on (e.g.
@@ -590,7 +589,7 @@ def is_wake_power_frame(decoded: dict) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def decode_command(value_b64: str) -> dict:
+def decode_command(value_b64: str) -> dict[str, Any]:
     """Decode a base64 command/response payload into a human-readable dict.
 
     Recognises the three app->machine frame families this integration emits
@@ -604,7 +603,7 @@ def decode_command(value_b64: str) -> dict:
     # Ayla returns string datapoints with surrounding whitespace (commonly a
     # trailing newline); normalise it so the frame decodes and round-trips.
     value_b64 = "".join(value_b64.split())
-    out: dict = {"raw_b64": value_b64}
+    out: dict[str, Any] = {"raw_b64": value_b64}
     try:
         raw = base64.b64decode(value_b64, validate=True)
     except ValueError, binascii.Error:
@@ -693,9 +692,10 @@ def decode_command(value_b64: str) -> dict:
     return out
 
 
-def builder_structural_b64(decoded: dict) -> str | None:
-    """Return the non-timestamp prefix THIS integration would emit for the same
-    command, so a captured frame can be compared structurally (payload + CRC)
+def builder_structural_b64(decoded: dict[str, Any]) -> str | None:
+    """Return the prefix THIS integration would emit for the same command.
+
+    Without the timestamp, so a captured frame can be compared structurally (payload + CRC)
     while ignoring the per-second timestamp. ``None`` if not comparable.
     """
     kind = decoded.get("type")
@@ -722,7 +722,7 @@ def builder_structural_b64(decoded: dict) -> str | None:
     return None
 
 
-def summarize_decoded(decoded: dict) -> str:
+def summarize_decoded(decoded: dict[str, Any]) -> str:
     """One-line human summary for logs."""
     if "error" in decoded:
         return f"undecodable ({decoded['error']}): {decoded.get('raw_b64')}"

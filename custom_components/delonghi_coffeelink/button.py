@@ -1,127 +1,83 @@
 """Button platform for DeLonghi Coffee Link - one button per beverage."""
 
-from __future__ import annotations
-
 import logging
+from typing import override
 
 from homeassistant.components.button import ButtonEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import (
-    ACTION_START,
-    ACTION_STOP,
-    BEVERAGES,
-    DOMAIN,
-    MANUFACTURER,
-    PROJECT_URL,
-)
+from .account import DelonghiConfigEntry
+from .const import ACTION_START, ACTION_STOP, BEVERAGES
 from .coordinator import DelonghiCoordinator
+from .entity import DelonghiEntity
 
 _LOGGER = logging.getLogger(__name__)
+
+# The coordinator puts commands in order itself, and a queued one has to be able
+# to wait behind a cloud connect that takes minutes.
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    entry: DelonghiConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    coordinators: list[DelonghiCoordinator] = hass.data[DOMAIN][entry.entry_id]
-    entities: list[ButtonEntity] = []
-    for coord in coordinators:
-        entities.append(DelonghiWakeButton(coord))
-        entities.append(DelonghiStandbyButton(coord))
-        for bev_id, key, friendly, icon in BEVERAGES:
-            entities.append(
-                DelonghiStartBeverageButton(coord, bev_id, key, friendly, icon)
-            )
-        entities.append(DelonghiStopButton(coord))
-        entities.append(DelonghiDumpRecipesButton(coord))
-        # One button per profile the machine's display offers; a machine that
-        # offers none simply gets none.
-        for slot, label in coord.user_profile_labels().items():
-            entities.append(DelonghiSetProfileButton(coord, slot, label))
-    async_add_entities(entities)
+    """Add the buttons of every machine."""
+
+    @callback
+    def _add_machine(coord: DelonghiCoordinator) -> None:
+        entities: list[ButtonEntity] = [
+            DelonghiWakeButton(coord),
+            DelonghiStandbyButton(coord),
+            *(
+                DelonghiStartBeverageButton(coord, bev_id, key)
+                for bev_id, key, _friendly, _icon in BEVERAGES
+            ),
+            DelonghiStopButton(coord),
+            DelonghiDumpRecipesButton(coord),
+            # One button per profile the machine's display offers; a machine that
+            # offers none simply gets none.
+            *(
+                DelonghiSetProfileButton(coord, slot, label)
+                for slot, label in coord.user_profile_labels().items()
+            ),
+        ]
+        async_add_entities(entities)
+
+    entry.runtime_data.async_for_each_machine(_add_machine)
 
 
-class _Base(CoordinatorEntity[DelonghiCoordinator], ButtonEntity):
-    _attr_has_entity_name = True
-
-    @property
-    def available(self) -> bool:
-        """Buttons stay available across a failed poll - on purpose.
-
-        A button has no state of its own to lose: its state is the timestamp of
-        the last press, and `unknown` until one happens. Letting the coordinator
-        take it unavailable therefore buys no information, and costs a real bug.
-        The logbook labels *every* state change of a `button` entity "Pressed"
-        (frontend `src/data/logbook.ts`, STATE_ACTION_MESSAGES), so the trip
-        through `unavailable` and back after any cloud hiccup was rendered as
-        every button on the machine being pressed in the same second, and fired
-        every `state` trigger watching them. Observed on a single Ayla 504.
-
-        Refusing a command to a machine that cannot receive it is the
-        coordinator preflight's job (`_ensure_machine_reachable`), which raises
-        with an error the user actually sees. That check reads the machine's
-        connection status, not our poll health, so nothing is lost by keeping
-        the buttons pressable here.
-        """
-        return True
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        d = self.coordinator.device
-        return DeviceInfo(
-            identifiers={(DOMAIN, d.dsn)},
-            name=d.name or f"DeLonghi {d.dsn}",
-            manufacturer=MANUFACTURER,
-            model=d.oem_model or d.model,
-            sw_version=d.sw_version,
-            configuration_url=PROJECT_URL,
-        )
-
-
-class DelonghiStartBeverageButton(_Base):
+class DelonghiStartBeverageButton(DelonghiEntity, ButtonEntity):
     """Press to START a specific beverage."""
 
-    def __init__(
-        self,
-        coord: DelonghiCoordinator,
-        bev_id: int,
-        key: str,
-        friendly: str,
-        icon: str,
-    ) -> None:
-        super().__init__(coord)
+    def __init__(self, coord: DelonghiCoordinator, bev_id: int, key: str) -> None:
+        """Bind the entity to its machine."""
+        super().__init__(coord, f"start_{key}")
         self._bev_id = bev_id
-        self._attr_unique_id = f"{coord.device.dsn}_start_{key}"
-        self._attr_translation_key = f"start_{key}"
-        self._attr_icon = icon
 
+    @override
     async def async_press(self) -> None:
         _LOGGER.info("Start beverage 0x%02x (%s)", self._bev_id, self.name)
         await self.coordinator.async_send_beverage(self._bev_id, ACTION_START)
 
 
-class DelonghiWakeButton(_Base):
+class DelonghiWakeButton(DelonghiEntity, ButtonEntity):
     """Wake the machine from standby (captured cmd family 0x84 0x0f)."""
 
     def __init__(self, coord: DelonghiCoordinator) -> None:
-        super().__init__(coord)
-        self._attr_unique_id = f"{coord.device.dsn}_wake"
-        self._attr_translation_key = "wake"
-        self._attr_icon = "mdi:power"
+        """Bind the entity to its machine."""
+        super().__init__(coord, "wake")
 
+    @override
     async def async_press(self) -> None:
         _LOGGER.info("Sending WAKE to machine")
         await self.coordinator.async_send_wake()
 
 
-class DelonghiStandbyButton(_Base):
+class DelonghiStandbyButton(DelonghiEntity, ButtonEntity):
     """Put the machine in standby / power it off (cmd family 0x84 0x0f, params 01 01).
 
     Same effect as pressing the physical power button. Validated live on the
@@ -130,25 +86,23 @@ class DelonghiStandbyButton(_Base):
     """
 
     def __init__(self, coord: DelonghiCoordinator) -> None:
-        super().__init__(coord)
-        self._attr_unique_id = f"{coord.device.dsn}_standby"
-        self._attr_translation_key = "standby"
-        self._attr_icon = "mdi:power-standby"
+        """Bind the entity to its machine."""
+        super().__init__(coord, "standby")
 
+    @override
     async def async_press(self) -> None:
         _LOGGER.info("Sending STANDBY to machine")
         await self.coordinator.async_send_standby()
 
 
-class DelonghiStopButton(_Base):
+class DelonghiStopButton(DelonghiEntity, ButtonEntity):
     """Press to STOP currently-running beverage (uses hot_water id + stop action as generic)."""
 
     def __init__(self, coord: DelonghiCoordinator) -> None:
-        super().__init__(coord)
-        self._attr_unique_id = f"{coord.device.dsn}_stop"
-        self._attr_translation_key = "stop"
-        self._attr_icon = "mdi:stop"
+        """Bind the entity to its machine."""
+        super().__init__(coord, "stop")
 
+    @override
     async def async_press(self) -> None:
         # NOTE: the exact beverage_id used to stop may matter; using 0x10 (hot water)
         # since that's the captured example. If machine needs the running beverage id,
@@ -157,7 +111,7 @@ class DelonghiStopButton(_Base):
         await self.coordinator.async_send_beverage(0x10, ACTION_STOP)
 
 
-class DelonghiDumpRecipesButton(_Base):
+class DelonghiDumpRecipesButton(DelonghiEntity, ButtonEntity):
     """Diagnostic: log the machine's stored recipe datapoints (read-only).
 
     Sends nothing to the machine - only dumps the recipe definitions it already
@@ -165,18 +119,18 @@ class DelonghiDumpRecipesButton(_Base):
     """
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
 
     def __init__(self, coord: DelonghiCoordinator) -> None:
-        super().__init__(coord)
-        self._attr_unique_id = f"{coord.device.dsn}_dump_recipes"
-        self._attr_translation_key = "dump_recipes"
-        self._attr_icon = "mdi:bug-outline"
+        """Bind the entity to its machine."""
+        super().__init__(coord, "dump_recipes")
 
+    @override
     async def async_press(self) -> None:
         self.coordinator.log_recipe_datapoints()
 
 
-class DelonghiSetProfileButton(_Base):
+class DelonghiSetProfileButton(DelonghiEntity, ButtonEntity):
     """Switch the machine to one user profile (a9 f0), one button per profile.
 
     A button and deliberately not a select: a profile changed on the machine's
@@ -186,14 +140,14 @@ class DelonghiSetProfileButton(_Base):
     """
 
     def __init__(self, coord: DelonghiCoordinator, slot: int, label: str) -> None:
-        super().__init__(coord)
+        """Bind the entity to its machine."""
+        super().__init__(coord, f"set_profile_{slot}")
         self._slot = slot
-        self._attr_unique_id = f"{coord.device.dsn}_set_profile_{slot}"
         self._attr_translation_key = "set_profile"
         self._attr_translation_placeholders = {"profile": label}
-        self._attr_icon = "mdi:account"
         self._attr_entity_category = EntityCategory.CONFIG
 
+    @override
     async def async_press(self) -> None:
         _LOGGER.info("Switching to user profile %d (%s)", self._slot, self.name)
         await self.coordinator.async_send_profile(self._slot)

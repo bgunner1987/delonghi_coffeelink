@@ -10,6 +10,30 @@
           "region": "Région"
         },
         "data_description": {
+          "email": "L'adresse e-mail de votre compte Coffee Link.",
+          "password": "Le mot de passe de votre compte Coffee Link.",
+          "region": "Région où le compte Coffee Link a été créé. Choisissez Amérique du Nord pour un compte ouvert aux États-Unis ou au Canada."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Se reconnecter",
+        "description": "Le cloud De'Longhi n'accepte plus les identifiants enregistrés pour {email}. Entrez le mot de passe actuel de ce compte.",
+        "data": {
+          "password": "Mot de passe"
+        },
+        "data_description": {
+          "password": "Le mot de passe de votre compte Coffee Link."
+        }
+      },
+      "reconfigure": {
+        "title": "Modifier les identifiants ou la région",
+        "description": "Modifiez le mot de passe ou la région du compte {email}. Pour utiliser un autre compte, ajoutez-le comme nouvelle entrée.",
+        "data": {
+          "password": "Mot de passe",
+          "region": "Région"
+        },
+        "data_description": {
+          "password": "Le mot de passe de votre compte Coffee Link.",
           "region": "Région où le compte Coffee Link a été créé. Choisissez Amérique du Nord pour un compte ouvert aux États-Unis ou au Canada."
         }
       }
@@ -375,6 +399,33 @@
     },
     "unknown_profile": {
       "message": "{name} n'a pas de profil utilisateur {profile}. Profils exposés par cette machine : {known}."
+    },
+    "invalid_credentials": {
+      "message": "Le cloud De'Longhi a refusé l'adresse e-mail ou le mot de passe de ce compte. Reconnectez-vous."
+    },
+    "cloud_unreachable": {
+      "message": "Le cloud De'Longhi est injoignable ou ne répond pas correctement : {error}"
+    },
+    "no_devices": {
+      "message": "Le cloud De'Longhi ne liste aucune machine sur ce compte dans la région choisie."
+    },
+    "update_failed": {
+      "message": "Erreur inattendue lors de la lecture de la machine : {error}"
+    },
+    "no_command_channel": {
+      "message": "{name} (modèle {model}) n'expose aucun canal de commande connu : cette intégration ne le prend pas encore en charge. Merci de signaler le modèle avec les journaux de débogage."
+    },
+    "command_failed": {
+      "message": "La commande pour {name} n'est pas passée : {error}"
+    },
+    "invalid_base64": {
+      "message": "La commande n'est pas du base64 valide : rien n'a été envoyé."
+    }
+  },
+  "issues": {
+    "signature_not_learned": {
+      "title": "{name} n'accepte pas encore de commandes",
+      "description": "Home Assistant ne connaît pas encore la signature de {name}, et la machine ignore toute commande qui ne la porte pas.\n\nLancez une boisson ou allumez la machine une fois depuis l'application officielle Coffee Link pendant que Home Assistant fonctionne, puis fermez l'application. Home Assistant récupère la signature en une minute environ et ce message disparaît de lui-même."
     }
   }
 }

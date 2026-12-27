@@ -10,6 +10,30 @@
           "region": "Region"
         },
         "data_description": {
+          "email": "Die E-Mail-Adresse Ihres Coffee-Link-Kontos.",
+          "password": "Das Passwort Ihres Coffee-Link-Kontos.",
+          "region": "Wo Ihr Coffee-Link-Konto erstellt wurde. Wählen Sie Nordamerika für ein Konto aus den USA oder Kanada."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Erneut anmelden",
+        "description": "Die De'Longhi-Cloud akzeptiert die gespeicherten Zugangsdaten von {email} nicht mehr. Geben Sie das aktuelle Passwort dieses Kontos ein.",
+        "data": {
+          "password": "Passwort"
+        },
+        "data_description": {
+          "password": "Das Passwort Ihres Coffee-Link-Kontos."
+        }
+      },
+      "reconfigure": {
+        "title": "Zugangsdaten oder Region ändern",
+        "description": "Ändern Sie das Passwort oder die Region des Kontos {email}. Ein anderes Konto fügen Sie als neuen Eintrag hinzu.",
+        "data": {
+          "password": "Passwort",
+          "region": "Region"
+        },
+        "data_description": {
+          "password": "Das Passwort Ihres Coffee-Link-Kontos.",
           "region": "Wo Ihr Coffee-Link-Konto erstellt wurde. Wählen Sie Nordamerika für ein Konto aus den USA oder Kanada."
         }
       }
@@ -375,6 +399,33 @@
     },
     "unknown_profile": {
       "message": "{name} hat kein Benutzerprofil {profile}. Profile, die diese Maschine bereitstellt: {known}."
+    },
+    "invalid_credentials": {
+      "message": "Die De'Longhi-Cloud hat E-Mail-Adresse oder Passwort dieses Kontos abgelehnt. Melden Sie sich erneut an."
+    },
+    "cloud_unreachable": {
+      "message": "Die De'Longhi-Cloud ist nicht erreichbar oder antwortet nicht richtig: {error}"
+    },
+    "no_devices": {
+      "message": "Die De'Longhi-Cloud führt auf diesem Konto in der gewählten Region keine Maschine."
+    },
+    "update_failed": {
+      "message": "Unerwarteter Fehler beim Lesen der Maschine: {error}"
+    },
+    "no_command_channel": {
+      "message": "{name} (Modell {model}) bietet keinen bekannten Befehlskanal und wird daher noch nicht unterstützt. Bitte melden Sie das Modell mit Debug-Protokollen."
+    },
+    "command_failed": {
+      "message": "Der Befehl für {name} ist nicht durchgegangen: {error}"
+    },
+    "invalid_base64": {
+      "message": "Der Befehl ist kein gültiges Base64, daher wurde nichts gesendet."
+    }
+  },
+  "issues": {
+    "signature_not_learned": {
+      "title": "{name} nimmt noch keine Befehle an",
+      "description": "Home Assistant kennt die Signatur von {name} noch nicht, und ohne sie ignoriert die Maschine jeden Befehl.\n\nStarten Sie einmal ein Getränk oder schalten Sie die Maschine einmal in der offiziellen Coffee-Link-App ein, während Home Assistant läuft, und schließen Sie die App danach. Home Assistant übernimmt die Signatur innerhalb von etwa einer Minute, und diese Meldung verschwindet von selbst."
     }
   }
 }

@@ -10,6 +10,30 @@
           "region": "Region"
         },
         "data_description": {
+          "email": "E-postadressen till ditt Coffee Link-konto.",
+          "password": "Lösenordet till ditt Coffee Link-konto.",
+          "region": "Var ditt Coffee Link-konto skapades. Välj Nordamerika för ett konto som skapats i USA eller Kanada."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Logga in igen",
+        "description": "De'Longhis moln godtar inte längre de sparade inloggningsuppgifterna för {email}. Ange det aktuella lösenordet för kontot.",
+        "data": {
+          "password": "Lösenord"
+        },
+        "data_description": {
+          "password": "Lösenordet till ditt Coffee Link-konto."
+        }
+      },
+      "reconfigure": {
+        "title": "Ändra inloggning eller region",
+        "description": "Ändra lösenordet eller regionen för kontot {email}. Lägg till ett annat konto som en ny post.",
+        "data": {
+          "password": "Lösenord",
+          "region": "Region"
+        },
+        "data_description": {
+          "password": "Lösenordet till ditt Coffee Link-konto.",
           "region": "Var ditt Coffee Link-konto skapades. Välj Nordamerika för ett konto som skapats i USA eller Kanada."
         }
       }
@@ -375,6 +399,33 @@
     },
     "unknown_profile": {
       "message": "{name} har ingen användarprofil {profile}. Profiler maskinen exponerar: {known}."
+    },
+    "invalid_credentials": {
+      "message": "De'Longhis moln avvisade kontots e-postadress eller lösenord. Logga in igen."
+    },
+    "cloud_unreachable": {
+      "message": "De'Longhis moln kan inte nås eller svarar inte korrekt: {error}"
+    },
+    "no_devices": {
+      "message": "De'Longhis moln listar ingen maskin på det här kontot i den valda regionen."
+    },
+    "update_failed": {
+      "message": "Oväntat fel när maskinen lästes av: {error}"
+    },
+    "no_command_channel": {
+      "message": "{name} (modell {model}) har ingen känd kommandokanal och stöds därför inte av integrationen ännu. Rapportera gärna modellen med felsökningsloggar."
+    },
+    "command_failed": {
+      "message": "Kommandot till {name} gick inte fram: {error}"
+    },
+    "invalid_base64": {
+      "message": "Kommandot är inte giltig base64, så inget skickades."
+    }
+  },
+  "issues": {
+    "signature_not_learned": {
+      "title": "{name} tar inte emot kommandon ännu",
+      "description": "Home Assistant känner ännu inte till signaturen för {name}, och utan den ignorerar maskinen alla kommandon.\n\nStarta en dryck eller slå på maskinen en gång i den officiella Coffee Link-appen medan Home Assistant körs och stäng sedan appen. Home Assistant hämtar signaturen inom ungefär en minut och det här meddelandet försvinner av sig självt."
     }
   }
 }

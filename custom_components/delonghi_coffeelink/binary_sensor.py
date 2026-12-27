@@ -9,22 +9,21 @@ Eletta Explore) - so the PrimaDonna Soul gets no binary sensors and is untouched
 Bit layout derived from the DlghIoT client (TischenkoArseny, PR #9 / issue #7).
 """
 
-from __future__ import annotations
-
-from typing import Any
+from typing import Any, override
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
 )
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import DOMAIN, MANUFACTURER, PROJECT_URL
+from .account import DelonghiConfigEntry
 from .coordinator import DelonghiCoordinator
+from .entity import DelonghiEntity
+
+# Everything comes from the coordinator's poll.
+PARALLEL_UPDATES = 0
 
 _DECALC_PERCENT_PROPERTY = "d512_percentage_to_deca"
 _GROUNDS_COUNTER_PROPERTY = "d551_cnt_coffee_fondi"
@@ -47,16 +46,17 @@ def _prop_int(data: dict[str, Any] | None, prop_name: str) -> int:
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    entry: DelonghiConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    coordinators: list[DelonghiCoordinator] = hass.data[DOMAIN][entry.entry_id]
-    entities: list[BinarySensorEntity] = []
-    for coord in coordinators:
+    """Add the maintenance alarms of every machine that reports them."""
+
+    @callback
+    def _add_machine(coord: DelonghiCoordinator) -> None:
         # Maintenance bitfields are ECAM-only; never create these on Soul.
         if not coord.profile.uses_cloud_session:
-            continue
-        entities.extend(
+            return
+        async_add_entities(
             [
                 DelonghiWaterTankBinarySensor(coord),
                 DelonghiWasteContainerBinarySensor(coord),
@@ -64,37 +64,18 @@ async def async_setup_entry(
                 DelonghiFilterBinarySensor(coord),
             ]
         )
-    async_add_entities(entities)
+
+    entry.runtime_data.async_for_each_machine(_add_machine)
 
 
-class _Base(CoordinatorEntity[DelonghiCoordinator], BinarySensorEntity):
-    _attr_has_entity_name = True
+class _Base(DelonghiEntity, BinarySensorEntity):
     _attr_device_class = BinarySensorDeviceClass.PROBLEM
-
-    def __init__(
-        self, coord: DelonghiCoordinator, unique_suffix: str, icon: str
-    ) -> None:
-        super().__init__(coord)
-        self._attr_unique_id = f"{coord.device.dsn}_{unique_suffix}"
-        self._attr_translation_key = unique_suffix
-        self._attr_icon = icon
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        d = self.coordinator.device
-        return DeviceInfo(
-            identifiers={(DOMAIN, d.dsn)},
-            name=d.name or f"DeLonghi {d.dsn}",
-            manufacturer=MANUFACTURER,
-            model=d.oem_model or d.model,
-            sw_version=d.sw_version,
-            configuration_url=PROJECT_URL,
-        )
 
     def _monitor(self) -> dict[str, Any]:
         return self.coordinator.monitor or {}
 
     @property
+    @override
     def available(self) -> bool:
         monitor = self._monitor()
         return super().available and "alarms" in monitor and "error" not in monitor
@@ -104,9 +85,11 @@ class DelonghiWaterTankBinarySensor(_Base):
     """Water tank empty or removed (monitor alarm bit 0 / switch bit 4)."""
 
     def __init__(self, coord: DelonghiCoordinator) -> None:
-        super().__init__(coord, "water_tank_empty", "mdi:water-off")
+        """Bind the entity to its machine."""
+        super().__init__(coord, "water_tank_empty")
 
     @property
+    @override
     def is_on(self) -> bool | None:
         monitor = self._monitor()
         if "alarms" not in monitor:
@@ -119,6 +102,7 @@ class DelonghiWaterTankBinarySensor(_Base):
         return bool((alarms >> 0) & 1 or tank_missing)
 
     @property
+    @override
     def extra_state_attributes(self) -> dict[str, Any]:
         monitor = self._monitor()
         if "alarms" not in monitor:
@@ -139,9 +123,11 @@ class DelonghiWasteContainerBinarySensor(_Base):
     """Waste container full or missing."""
 
     def __init__(self, coord: DelonghiCoordinator) -> None:
-        super().__init__(coord, "waste_container_full", "mdi:delete-empty")
+        """Bind the entity to its machine."""
+        super().__init__(coord, "waste_container_full")
 
     @property
+    @override
     def is_on(self) -> bool | None:
         monitor = self._monitor()
         if "alarms" not in monitor:
@@ -153,6 +139,7 @@ class DelonghiWasteContainerBinarySensor(_Base):
         return (not container_present) or waste_full
 
     @property
+    @override
     def extra_state_attributes(self) -> dict[str, Any]:
         monitor = self._monitor()
         if "alarms" not in monitor:
@@ -172,9 +159,11 @@ class DelonghiDecalcificationBinarySensor(_Base):
     """Decalcification needed (alarm bit or percentage threshold)."""
 
     def __init__(self, coord: DelonghiCoordinator) -> None:
-        super().__init__(coord, "decalcification_needed", "mdi:coffee-maker")
+        """Bind the entity to its machine."""
+        super().__init__(coord, "decalcification_needed")
 
     @property
+    @override
     def is_on(self) -> bool | None:
         monitor = self._monitor()
         if "alarms" not in monitor:
@@ -184,6 +173,7 @@ class DelonghiDecalcificationBinarySensor(_Base):
         return descale_alarm or decalc_percent >= 90
 
     @property
+    @override
     def extra_state_attributes(self) -> dict[str, Any]:
         monitor = self._monitor()
         if "alarms" not in monitor:
@@ -200,9 +190,11 @@ class DelonghiFilterBinarySensor(_Base):
     """Water filter replacement needed."""
 
     def __init__(self, coord: DelonghiCoordinator) -> None:
-        super().__init__(coord, "filter_change_needed", "mdi:filter-variant")
+        """Bind the entity to its machine."""
+        super().__init__(coord, "filter_change_needed")
 
     @property
+    @override
     def is_on(self) -> bool | None:
         monitor = self._monitor()
         if "alarms" not in monitor:
@@ -210,6 +202,7 @@ class DelonghiFilterBinarySensor(_Base):
         return bool((monitor["alarms"] >> 3) & 1)
 
     @property
+    @override
     def extra_state_attributes(self) -> dict[str, Any]:
         monitor = self._monitor()
         if "alarms" not in monitor:

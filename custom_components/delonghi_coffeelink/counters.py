@@ -10,8 +10,7 @@ own (see tests/test_counters.py). Two value shapes exist across models:
   the integer sub-values and the raw object is exposed as attributes.
 """
 
-from __future__ import annotations
-
+from contextlib import suppress
 import json
 from typing import Any
 
@@ -41,10 +40,8 @@ def parse_counter_value(val: Any) -> int | None:
             return None
         total = 0
         for sub in data.values():
-            try:
+            with suppress(ValueError, TypeError):
                 total += int(sub)
-            except ValueError, TypeError:
-                pass
         return total
     try:
         return int(val_str)
@@ -60,7 +57,7 @@ def parse_water_volume_liters(val: Any) -> float | None:
     return round(milliliters / 1000, 3)
 
 
-def counter_breakdown(val: Any) -> dict | None:
+def counter_breakdown(val: Any) -> dict[str, Any] | None:
     """Return the per-recipe JSON breakdown of a counter value, else ``None``.
 
     Only JSON-object values (Eletta aggregated counters) have a breakdown; plain

@@ -24,12 +24,12 @@ from pathlib import Path
 
 import pytest
 
-if importlib.util.find_spec("homeassistant") is not None:  # pragma: no cover
-    # A real Home Assistant is installed (CI with pytest-homeassistant-custom-
-    # component): the stubs below would shadow it for every later import, so this
-    # module steps aside - port these cases to the HA fixtures instead.
+if "pytest_homeassistant" in sys.modules:  # pragma: no cover
+    # The real Home Assistant is in use in this very run: the stubs below would
+    # shadow it for every later import. Its tests live in tests_ha/ and run on
+    # their own (see README, "Running the tests").
     pytest.skip(
-        "real Home Assistant present; stub-based coordinator tests skipped",
+        "real Home Assistant loaded; run this folder on its own",
         allow_module_level=True,
     )
 
@@ -56,8 +56,11 @@ class _StubStore:
 class _StubCoordinator:
     """helpers.update_coordinator.DataUpdateCoordinator."""
 
-    def __init__(self, hass, logger, name=None, update_interval=None) -> None:
+    def __init__(
+        self, hass, logger, config_entry=None, name=None, update_interval=None
+    ) -> None:
         self.hass = hass
+        self.config_entry = config_entry
         self.logger = logger
         self.name = name
         self.update_interval = update_interval
@@ -73,20 +76,6 @@ class _StubCoordinator:
 
     async def async_request_refresh(self) -> None:
         return None
-
-
-class _StubCoordinatorEntity:
-    """helpers.update_coordinator.CoordinatorEntity, recording state writes."""
-
-    def __init__(self, coordinator) -> None:
-        self.coordinator = coordinator
-        self.state_writes = 0
-
-    def __class_getitem__(cls, item):  # CoordinatorEntity[DelonghiCoordinator]
-        return cls
-
-    def async_write_ha_state(self) -> None:
-        self.state_writes += 1
 
 
 class _StubHomeAssistantError(Exception):
@@ -108,14 +97,17 @@ class _FakeHass:
 
 
 class _StubCoordinatorEntity:
-    """helpers.update_coordinator.CoordinatorEntity.
+    """helpers.update_coordinator.CoordinatorEntity, recording state writes.
 
-    Only the part under test is reproduced: HA's own class ties `available` to
-    the coordinator's last poll, which is exactly what button.py overrides.
+    Like HA's own class it ties `available` to the coordinator's last poll.
     """
 
     def __init__(self, coordinator, context=None) -> None:
         self.coordinator = coordinator
+        self.state_writes = 0
+
+    def async_write_ha_state(self) -> None:
+        self.state_writes += 1
 
     def __class_getitem__(cls, item):  # CoordinatorEntity[DelonghiCoordinator]
         return cls
@@ -135,14 +127,34 @@ class _StubButtonEntity:
 def _install_stubs() -> None:
     core = types.ModuleType("homeassistant.core")
     core.HomeAssistant = object
+    core.callback = lambda func: func
     exceptions = types.ModuleType("homeassistant.exceptions")
     exceptions.HomeAssistantError = _StubHomeAssistantError
+    exceptions.ServiceValidationError = type(
+        "ServiceValidationError", (_StubHomeAssistantError,), {}
+    )
+    exceptions.ConfigEntryAuthFailed = type(
+        "ConfigEntryAuthFailed", (_StubHomeAssistantError,), {}
+    )
+    issue_registry = types.ModuleType("homeassistant.helpers.issue_registry")
+    issue_registry.IssueSeverity = types.SimpleNamespace(WARNING="warning")
+    issue_registry.async_create_issue = lambda *args, **kwargs: None
+    issue_registry.async_delete_issue = lambda *args, **kwargs: None
+    helpers = types.ModuleType("homeassistant.helpers")
+    helpers.issue_registry = issue_registry
+    dt_util = types.ModuleType("homeassistant.util.dt")
+    dt_util.utcnow = lambda: dt.datetime.now(dt.UTC)
+    util = types.ModuleType("homeassistant.util")
+    util.dt = dt_util
     storage = types.ModuleType("homeassistant.helpers.storage")
     storage.Store = _StubStore
     upd = types.ModuleType("homeassistant.helpers.update_coordinator")
     upd.DataUpdateCoordinator = _StubCoordinator
     upd.CoordinatorEntity = _StubCoordinatorEntity
-    upd.UpdateFailed = type("UpdateFailed", (Exception,), {})
+    upd.UpdateFailed = type("UpdateFailed", (_StubHomeAssistantError,), {})
+    upd.UpdateFailedUnreachable = type(
+        "UpdateFailedUnreachable", (upd.UpdateFailed,), {}
+    )
     # The entity platforms: button.py is loaded here too, so its imports resolve.
     button_mod = types.ModuleType("homeassistant.components.button")
     button_mod.ButtonEntity = _StubButtonEntity
@@ -155,7 +167,7 @@ def _install_stubs() -> None:
     device_registry = types.ModuleType("homeassistant.helpers.device_registry")
     device_registry.DeviceInfo = dict
     entity_platform = types.ModuleType("homeassistant.helpers.entity_platform")
-    entity_platform.AddEntitiesCallback = object
+    entity_platform.AddConfigEntryEntitiesCallback = object
     for name, mod in (
         ("homeassistant", types.ModuleType("homeassistant")),
         ("homeassistant.components", types.ModuleType("homeassistant.components")),
@@ -164,7 +176,10 @@ def _install_stubs() -> None:
         ("homeassistant.const", ha_const),
         ("homeassistant.core", core),
         ("homeassistant.exceptions", exceptions),
-        ("homeassistant.helpers", types.ModuleType("homeassistant.helpers")),
+        ("homeassistant.helpers", helpers),
+        ("homeassistant.helpers.issue_registry", issue_registry),
+        ("homeassistant.util", util),
+        ("homeassistant.util.dt", dt_util),
         ("homeassistant.helpers.device_registry", device_registry),
         ("homeassistant.helpers.entity_platform", entity_platform),
         ("homeassistant.helpers.storage", storage),
@@ -256,7 +271,9 @@ def _coord(oem_model: str, connection_status: str = "Online", client=None):
         connection_status=connection_status,
         connected_at="2026-08-12T04:01:46Z",
     )
-    coord = coordinator.DelonghiCoordinator(_FakeHass(), client, device)
+    coord = coordinator.DelonghiCoordinator(
+        _FakeHass(), types.SimpleNamespace(entry_id="entry_1"), client, device
+    )
     coord.command_property = "data_request"
     return coord
 
@@ -733,12 +750,83 @@ def test_a_failed_connect_reaches_every_waiting_caller(monkeypatch):
     asyncio.run(_run())
 
 
+def test_the_last_power_request_during_a_connect_wins(monkeypatch):
+    """On, off, on while one connect runs has to end with the machine on.
+
+    The third request used to be taken for a repeat of the first and dropped, so
+    the machine executed wake, standby - and stayed off.
+    """
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        client = _SessionClient()
+        client.release_post.clear()
+        coord = _session_coord(client)
+        calls = [asyncio.create_task(coord.async_send_wake())]
+        await client.post_started.wait()
+        for send in (
+            coord.async_send_standby,
+            coord.async_send_wake,
+            coord.async_send_wake,  # a real repeat: still not sent twice
+        ):
+            calls.append(asyncio.create_task(send()))
+            await asyncio.sleep(0)
+        client.release_post.set()
+        await asyncio.gather(*calls)
+
+        assert client.post_calls == 1
+        params = [base64.b64decode(value)[4:6].hex() for _, _, value in client.writes]
+        assert params == ["0201", "0101", "0201"]
+        assert coord._session_waiting_kinds == set()
+
+    asyncio.run(_run())
+
+
+def test_two_different_profiles_during_a_connect_are_both_sent(monkeypatch):
+    """They used to share one kind, so the second one was dropped as a repeat."""
+    monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
+
+    async def _run() -> None:
+        client = _SessionClient()
+        client.release_post.clear()
+        coord = _session_coord(client)
+        first = asyncio.create_task(coord.async_send_profile(1))
+        await client.post_started.wait()
+        second = asyncio.create_task(coord.async_send_profile(2))
+        await asyncio.sleep(0)
+        client.release_post.set()
+        await asyncio.gather(first, second)
+
+        assert [base64.b64decode(value)[4] for _, _, value in client.writes] == [1, 2]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("oem_model", ["DL-millcore", "DL-striker-cb"])
+@pytest.mark.parametrize("error", [ac.CloudError("HTTP 502"), ac.AuthError("no")])
+def test_a_command_the_cloud_refuses_is_a_translated_error(oem_model, error):
+    """The user has to read what happened, not a traceback of our own classes."""
+
+    class _Refusing(_RecordingClient):
+        async def async_set_property_value(self, dsn, prop, value):
+            raise error
+
+    coord = _coord(oem_model, client=_Refusing())
+    with pytest.raises(_StubHomeAssistantError) as err:
+        asyncio.run(coord.async_send_wake())
+    assert err.value.translation_key == "command_failed"
+    assert err.value.translation_placeholders == {
+        "name": "Coffee Maker",
+        "error": str(error),
+    }
+    assert err.value.__cause__ is error
+
+
 def test_an_orphaned_failed_connect_is_not_reported_as_unretrieved(monkeypatch):
     """Every caller cancelled, then the connect fails: no asyncio complaint.
 
-    asyncio.shield marks the inner task's exception as retrieved when its outer
-    future is cancelled, and every caller awaits the connect through shield -
-    this pins that, so nobody "fixes" it with a done-callback later.
+    Up to Python 3.13 asyncio.shield kept quiet about that; since 3.14 it reports
+    an "exception in shielded future", hence _wait_for_connect plus done-callback.
     """
     monkeypatch.setattr(coordinator, "CONNECT_SETTLE_DELAY", 0)
 
@@ -1234,6 +1322,9 @@ def test_transient_poll_failure_preserves_last_valid_coordinator_data():
     last_valid = {"temperature": {"name": "temperature", "value": 92}}
     coord.data = last_valid
 
+    # The tolerated run serves the last good data, then the failure is reported.
+    for _ in range(const.TRANSIENT_FAILURE_TOLERANCE):
+        assert asyncio.run(coord._async_update_data()) is last_valid
     with pytest.raises(coordinator.UpdateFailed) as exc_info:
         asyncio.run(coord._async_update_data())
 
@@ -1331,7 +1422,7 @@ def test_the_last_connected_sensor_is_registered_on_every_machine():
     source = (PKG_DIR / "sensor.py").read_text(encoding="utf-8")
 
     assert "entities.append(DelonghiLastConnectedSensor(coord))" in source
-    assert 'super().__init__(coord, "last_connected", "mdi:clock-outline")' in source
+    assert 'super().__init__(coord, "last_connected")' in source
     assert "self.coordinator.device.connected_at" in source
 
 
@@ -1987,9 +2078,9 @@ def test_an_unknown_region_is_refused():
 
 def _buttons(coord):
     """One instance of every button class the platform registers."""
-    bev_id, key, friendly, icon = const.BEVERAGES[0]
+    bev_id, key, _friendly, _icon = const.BEVERAGES[0]
     return [
-        button.DelonghiStartBeverageButton(coord, bev_id, key, friendly, icon),
+        button.DelonghiStartBeverageButton(coord, bev_id, key),
         button.DelonghiWakeButton(coord),
         button.DelonghiStandbyButton(coord),
         button.DelonghiStopButton(coord),
@@ -1997,48 +2088,31 @@ def _buttons(coord):
     ]
 
 
-def test_the_stub_still_ties_availability_to_the_poll():
-    """Control group: without the override, a failed poll takes an entity out.
-
-    Everything below asserts that buttons do NOT follow the coordinator, which
-    would pass just as well against a stub that never made anything unavailable.
-    """
-
-    class _Plain(_StubCoordinatorEntity):
-        pass
-
-    coord = _coord("DL-millcore")
-    entity = _Plain(coord)
-    assert entity.available is True
-    coord.last_update_success = False
-    assert entity.available is False
-
-
-def test_buttons_stay_available_across_a_failed_poll():
+def test_buttons_follow_the_poll_once_the_tolerated_failures_are_used_up():
     """The logbook renders every button state change as "Pressed".
 
-    A single Ayla 504 took the whole platform unavailable, and the return trip
-    to `unknown` 30 s later was drawn as every button being pressed in the same
-    second - and fires any `state` trigger watching them. Nothing was sent to
-    the machine; the logbook simply has no other word for a button. Keeping the
-    entities available removes the state change that is being mislabelled.
+    A single Ayla 504 used to take the whole platform unavailable, which the
+    logbook drew as every button being pressed. Such blips no longer reach
+    `last_update_success` at all (see the tolerance cases below), so the buttons
+    need no override of their own. A real outage does take them out, like every
+    other entity of a machine the cloud cannot be asked about.
     """
     coord = _coord("DL-millcore")
+    for entity in _buttons(coord):
+        assert entity.available is True, f"{type(entity).__name__} is unavailable"
     coord.last_update_success = False
     for entity in _buttons(coord):
-        assert entity.available is True, f"{type(entity).__name__} went unavailable"
+        assert entity.available is False, f"{type(entity).__name__} claims to work"
 
 
 def test_an_available_button_still_refuses_an_offline_machine():
     """Availability is not the guard - the coordinator preflight is.
 
-    This is what makes the constant `available` safe: pressability says nothing
-    about whether the command will be sent, and an Offline machine still gets
+    Pressability says nothing about whether the command will be sent, and an Offline machine still gets
     the refusal (with a user-visible error) rather than a write Ayla accepts and
     never delivers.
     """
     coord = _coord("DL-millcore", connection_status="Offline", client=_RecordingClient())
-    coord.last_update_success = False
     entity = _buttons(coord)[0]
     assert entity.available is True
     with pytest.raises(_StubHomeAssistantError):
@@ -2388,10 +2462,12 @@ def test_an_app_profile_frame_is_captured_but_never_learned_as_a_beverage():
 # --- profile buttons ---------------------------------------------------------
 
 def _profile_buttons(coord) -> list:
-    entry = types.SimpleNamespace(entry_id="entry-1")
-    hass = types.SimpleNamespace(data={const.DOMAIN: {entry.entry_id: [coord]}})
+    account = types.SimpleNamespace(
+        async_for_each_machine=lambda add_machine: add_machine(coord)
+    )
+    entry = types.SimpleNamespace(entry_id="entry-1", runtime_data=account)
     added: list = []
-    asyncio.run(button.async_setup_entry(hass, entry, added.extend))
+    asyncio.run(button.async_setup_entry(None, entry, added.extend))
     return [e for e in added if isinstance(e, button.DelonghiSetProfileButton)]
 
 
@@ -2437,9 +2513,8 @@ def test_pressing_a_profile_button_sends_that_slot():
     assert base64.b64decode(client.writes[0][2])[:7].hex(" ") == "0d 06 a9 f0 03 f7 82"
 
 
-def test_a_profile_button_is_pressable_across_a_failed_poll():
-    """A button claims to know nothing, so a cloud hiccup cannot make it lie -
-    the only refusal is the coordinator's own reachability preflight."""
+def test_a_profile_press_is_not_refused_because_of_a_failed_poll():
+    """The only refusal is the coordinator's own reachability preflight."""
     coord = _soul_with_catalog(_RecordingClient())
     coord.last_update_success = False
     entity = button.DelonghiSetProfileButton(coord, 2, "Profile 2")

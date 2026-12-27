@@ -15,8 +15,6 @@ sent, and the published status as soon as it agrees - or once the hold has
 run out, whichever comes first. A failed command clears the request at once.
 """
 
-from __future__ import annotations
-
 import math
 from typing import Any
 
@@ -44,6 +42,7 @@ class PowerIntent:
     """The last on/off request and how long it still outranks the machine."""
 
     def __init__(self) -> None:
+        """Start without a request."""
         self.target: bool | None = None
         self._deadline = 0.0
         self._token = 0
@@ -68,6 +67,7 @@ class PowerIntent:
 
     @property
     def in_flight(self) -> bool:
+        """Return whether a command is still on its way."""
         return self.target is not None and self._deadline == math.inf
 
     def resolve(self, reported: bool | None, now: float) -> bool | None:

@@ -4,8 +4,6 @@ Auth chain: Gigya email/password login -> Gigya JWT (HMAC-SHA1 signed request)
  -> Ayla SSO sign-in -> Ayla access_token.
 """
 
-from __future__ import annotations
-
 import asyncio
 import base64
 from dataclasses import dataclass, field
@@ -38,10 +36,15 @@ class AuthError(Exception):
     """Raised when authentication fails."""
 
 
+class InvalidCredentialsError(AuthError):
+    """Raised when the account itself is refused, so only the user can fix it."""
+
+
 class CloudError(Exception):
     """Raised for Ayla API errors."""
 
     def __init__(self, message: str, *, http_status: int | None = None) -> None:
+        """Keep the HTTP status with the message."""
         super().__init__(message)
         self.http_status = http_status
 
@@ -67,6 +70,11 @@ class AylaDevice:
     properties: dict[str, Any] = field(default_factory=dict)
 
 
+# Gigya codes that mean the login data is refused: account disabled, wrong e-mail
+# or password, unknown account, password change required. Everything else (rate
+# limit, server fault, ...) may heal by itself and must not ask for a new password.
+_GIGYA_CREDENTIAL_ERRORS = frozenset({403041, 403042, 403047, 403100})
+
 _TIMEOUT = aiohttp.ClientTimeout(total=CLOUD_HTTP_TIMEOUT)
 
 
@@ -80,6 +88,7 @@ class DelonghiAylaClient:
         password: str,
         region: str = DEFAULT_REGION,
     ) -> None:
+        """Prepare the client; nothing is sent yet."""
         if region not in AYLA_REGIONS:
             raise ValueError(f"Unknown Ayla region: {region!r}")
         self._session = session
@@ -87,11 +96,11 @@ class DelonghiAylaClient:
         self._password = password
         self._region = AYLA_REGIONS[region]
         self._access_token: str | None = None
-        self._refresh_token: str | None = None
         self._expires_at: float = 0
 
     @property
     def ads_url(self) -> str:
+        """Return the device API base URL of the region."""
         return self._region["ads_url"]
 
     async def async_authenticate(self) -> None:
@@ -106,6 +115,14 @@ class DelonghiAylaClient:
 
     def _auth_headers(self) -> dict[str, str]:
         return {"Authorization": f"auth_token {self._access_token}"}
+
+    def _drop_refused_token(self, status: int) -> None:
+        """Log in again before the next call when the cloud refuses our token.
+
+        A token revoked before its expiry would otherwise be used until then.
+        """
+        if status == 401:
+            self._access_token = None
 
     @staticmethod
     def _value_hint(value: Any) -> str:
@@ -185,6 +202,7 @@ class DelonghiAylaClient:
                         continue
 
                     if resp.status not in ok_status:
+                        self._drop_refused_token(resp.status)
                         raise CloudError(
                             f"{op or method} failed (HTTP {resp.status}): {text[:300]}",
                             http_status=resp.status,
@@ -242,12 +260,40 @@ class DelonghiAylaClient:
             raise last_error
         raise CloudError(f"{op or method} failed after retries")
 
+    async def _post(
+        self, url: str, op: str, headers: dict[str, str] | None = None, **body: Any
+    ) -> tuple[int, str]:
+        """POST once, never retried; a network failure becomes a CloudError.
+
+        Without that, no internet at startup ended in an unexpected error that
+        Home Assistant does not retry, and a lost command in a raw traceback.
+        """
+        try:
+            async with self._session.post(
+                url, headers=headers, timeout=_TIMEOUT, **body
+            ) as resp:
+                return resp.status, await resp.text()
+        except (aiohttp.ClientError, TimeoutError) as err:
+            kind = "timeout" if isinstance(err, TimeoutError) else "network error"
+            raise CloudError(f"{op}: {kind} {err}".rstrip()) from err
+
+    @staticmethod
+    def _login_answer(text: str, op: str) -> dict[str, Any]:
+        """Parse one answer of the login chain; it is always a JSON object."""
+        try:
+            body = json.loads(text)
+        except json.JSONDecodeError as err:
+            raise CloudError(f"{op}: expected JSON, got {text[:200]}") from err
+        if not isinstance(body, dict):
+            raise CloudError(f"{op}: expected an object, got {type(body).__name__}")
+        return body
+
     async def _gigya_login_and_jwt(self) -> str:
         """Login to Gigya + get JWT via signed request (HMAC-SHA1 with sessionSecret)."""
         login_url = f"{GIGYA_BASE_URL}/accounts.login"
-        async with self._session.post(
+        _, text = await self._post(
             login_url,
-            timeout=_TIMEOUT,
+            "Gigya login",
             data={
                 "apiKey": GIGYA_API_KEY,
                 "loginID": self._email,
@@ -255,15 +301,20 @@ class DelonghiAylaClient:
                 "format": "json",
                 "targetEnv": "mobile",
             },
-        ) as resp:
-            body = json.loads(await resp.text())
-        if body.get("errorCode") != 0:
-            raise AuthError(
-                f"Gigya login failed: {body.get('errorMessage')} (code {body.get('errorCode')})"
-            )
+        )
+        body = self._login_answer(text, "Gigya login")
+        code = body.get("errorCode")
+        if code != 0:
+            message = f"Gigya login failed: {body.get('errorMessage')} (code {code})"
+            if code in _GIGYA_CREDENTIAL_ERRORS:
+                raise InvalidCredentialsError(message)
+            raise AuthError(message)
 
-        session_token = body["sessionInfo"]["sessionToken"]
-        session_secret = body["sessionInfo"]["sessionSecret"]
+        try:
+            session_token = body["sessionInfo"]["sessionToken"]
+            session_secret = base64.b64decode(body["sessionInfo"]["sessionSecret"])
+        except (KeyError, TypeError, ValueError) as err:
+            raise CloudError("Gigya login: no usable session in the answer") from err
 
         timestamp = str(int(time.time()))
         nonce = f"{timestamp}_1"
@@ -281,16 +332,16 @@ class DelonghiAylaClient:
         )
         base_str = f"POST&{urllib.parse.quote(url, safe='')}&{urllib.parse.quote(sorted_params, safe='')}"
         sig = base64.b64encode(
-            hmac.new(
-                base64.b64decode(session_secret), base_str.encode(), hashlib.sha1
-            ).digest()
+            hmac.new(session_secret, base_str.encode(), hashlib.sha1).digest()
         ).decode()
         params["sig"] = sig
-        async with self._session.post(url, data=params, timeout=_TIMEOUT) as resp:
-            jwt_body = json.loads(await resp.text())
+        _, text = await self._post(url, "Gigya getJWT", data=params)
+        jwt_body = self._login_answer(text, "Gigya getJWT")
         if jwt_body.get("errorCode") != 0:
             raise AuthError(f"Gigya getJWT failed: {jwt_body.get('errorMessage')}")
-        return jwt_body["id_token"]
+        if not isinstance(token := jwt_body.get("id_token"), str):
+            raise CloudError("Gigya getJWT: no id_token in the answer")
+        return token
 
     async def _ayla_sso_sign_in(self, jwt_token: str) -> None:
         """Exchange JWT for Ayla access_token (form-urlencoded)."""
@@ -300,15 +351,14 @@ class DelonghiAylaClient:
             "app_id": self._region["app_id"],
             "app_secret": self._region["app_secret"],
         }
-        async with self._session.post(url, data=data, timeout=_TIMEOUT) as resp:
-            if resp.status not in (200, 201):
-                text = await resp.text()
-                raise AuthError(f"Ayla SSO failed (HTTP {resp.status}): {text[:300]}")
-            body = await resp.json()
+        status, text = await self._post(url, "Ayla SSO", data=data)
+        if status not in (200, 201):
+            raise AuthError(f"Ayla SSO failed (HTTP {status}): {text[:300]}")
+        body = self._login_answer(text, "Ayla SSO")
         if "access_token" not in body:
-            raise AuthError(f"Ayla SSO: no access_token in response: {body}")
+            # Names only: the answer may carry other tokens.
+            raise AuthError(f"Ayla SSO: no access_token among {sorted(body)}")
         self._access_token = body["access_token"]
-        self._refresh_token = body.get("refresh_token")
         self._expires_at = time.time() + body.get("expires_in", 3600)
 
     async def async_get_devices(self) -> list[AylaDevice]:
@@ -376,42 +426,26 @@ class DelonghiAylaClient:
 
     async def async_set_property_value(
         self, dsn: str, property_name: str, value: Any
-    ) -> dict[str, Any]:
-        """Write a value to a device property (e.g. data_request)."""
+    ) -> None:
+        """Write a value to a device property (e.g. data_request), exactly once.
+
+        Not retried on purpose: a lost answer does not mean a lost command, and
+        a second write could brew a second cup.
+        """
         await self.async_ensure_auth()
         url = f"{self.ads_url}/apiv1/dsns/{dsn}/properties/{property_name}/datapoints.json"
-        async with self._session.post(
+        status, text = await self._post(
             url,
+            f"set_property {property_name}",
             headers=self._auth_headers(),
             json={"datapoint": {"value": value}},
-            timeout=_TIMEOUT,
-        ) as resp:
-            if resp.status not in (200, 201):
-                text = await resp.text()
-                raise CloudError(
-                    f"set_property {property_name} failed (HTTP {resp.status}): {text[:300]}"
-                )
-            return await resp.json()
-
-    async def async_get_property(self, dsn: str, property_name: str) -> dict[str, Any]:
-        """Fetch a single device property (fallback when coordinator.data is empty)."""
-        await self.async_ensure_auth()
-        url = f"{self.ads_url}/apiv1/dsns/{dsn}/properties/{property_name}.json"
-        async with self._session.get(
-            url, headers=self._auth_headers(), timeout=_TIMEOUT
-        ) as resp:
-            if resp.status != 200:
-                text = await resp.text()
-                raise CloudError(
-                    f"get_property {property_name} failed (HTTP {resp.status}): {text[:300]}"
-                )
-            data = await resp.json()
-        prop = data.get("property")
-        if not isinstance(prop, dict):
+        )
+        if status not in (200, 201):
+            self._drop_refused_token(status)
             raise CloudError(
-                f"get_property {property_name}: unexpected response {data!r}"
+                f"set_property {property_name} failed (HTTP {status}): {text[:300]}",
+                http_status=status,
             )
-        return prop
 
     async def async_get_property_resilient(
         self, dsn: str, property_name: str
@@ -424,7 +458,7 @@ class DelonghiAylaClient:
             ok_status=frozenset({200}),
             op=f"get {property_name}",
         )
-        prop = data.get("property")
+        prop = data.get("property") if isinstance(data, dict) else None
         if not isinstance(prop, dict):
             raise CloudError(
                 f"get_property {property_name}: unexpected response {data!r}"
@@ -440,7 +474,7 @@ class DelonghiAylaClient:
 
     async def async_post_cloud_session(
         self, dsn: str, connected_property: str, integration_app_id: int
-    ) -> dict[str, Any]:
+    ) -> None:
         """Register a cloud app session (app_device_connected / device_connected).
 
         Payload: base64(timestamp_4bytes + signed_app_id_4bytes), per DlghIoT.
@@ -462,14 +496,13 @@ class DelonghiAylaClient:
             f"{self.ads_url}/apiv1/dsns/{dsn}/properties/"
             f"{connected_property}/datapoints.json"
         )
-        result = await self._request_json(
+        await self._request_json(
             "POST",
             url,
             json_body={"datapoint": {"value": payload}},
             ok_status=frozenset({200, 201}),
             op=f"set {connected_property}",
         )
-        return result or {}
 
 
 def normalize_signed_app_id(app_id: int) -> int:

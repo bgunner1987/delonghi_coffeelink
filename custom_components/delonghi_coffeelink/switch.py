@@ -6,67 +6,52 @@ from Machine Status). The switch sends Wake or Standby itself and follows
 Machine Status on its own; see ``power.py`` for how the two are reconciled.
 """
 
-from __future__ import annotations
-
 from collections.abc import Awaitable, Callable
-import logging
 import time
-from typing import Any
+from typing import Any, override
 
 from homeassistant.components.switch import SwitchEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import DOMAIN, MANUFACTURER
+from .account import DelonghiConfigEntry
 from .coordinator import DelonghiCoordinator
+from .entity import DelonghiEntity
 from .power import PowerIntent, reported_power
 
-_LOGGER = logging.getLogger(__name__)
+# The coordinator puts commands in order itself, and a queued one has to be able
+# to wait behind a cloud connect that takes minutes.
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    entry: DelonghiConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    coordinators: list[DelonghiCoordinator] = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities(DelonghiPowerSwitch(coord) for coord in coordinators)
+    """Add the power switch of every machine."""
+    entry.runtime_data.async_for_each_machine(
+        lambda coord: async_add_entities([DelonghiPowerSwitch(coord)])
+    )
 
 
-class DelonghiPowerSwitch(CoordinatorEntity[DelonghiCoordinator], SwitchEntity):
+class DelonghiPowerSwitch(DelonghiEntity, SwitchEntity):
     """On = the machine is awake (or waking up); off = standby."""
 
-    _attr_has_entity_name = True
-    _attr_translation_key = "power"
-    _attr_icon = "mdi:coffee-maker"
-
     def __init__(self, coord: DelonghiCoordinator) -> None:
-        super().__init__(coord)
-        self._attr_unique_id = f"{coord.device.dsn}_power"
+        """Bind the entity to its machine."""
+        super().__init__(coord, "power")
         self._intent = PowerIntent()
 
     @property
-    def device_info(self) -> DeviceInfo:
-        d = self.coordinator.device
-        return DeviceInfo(
-            identifiers={(DOMAIN, d.dsn)},
-            name=d.name or f"DeLonghi {d.dsn}",
-            manufacturer=MANUFACTURER,
-            model=d.oem_model or d.model,
-            sw_version=d.sw_version,
-            configuration_url=f"http://{d.lan_ip}" if d.lan_ip else None,
-        )
-
-    @property
+    @override
     def is_on(self) -> bool | None:
         return self._intent.resolve(
             reported_power(self.coordinator.monitor), time.monotonic()
         )
 
     @property
+    @override
     def extra_state_attributes(self) -> dict[str, Any]:
         return {
             "machine_status": self.coordinator.monitor.get("status_name"),
@@ -77,9 +62,11 @@ class DelonghiPowerSwitch(CoordinatorEntity[DelonghiCoordinator], SwitchEntity):
             ),
         }
 
+    @override
     async def async_turn_on(self, **kwargs: Any) -> None:
         await self._command(True, self.coordinator.async_send_wake)
 
+    @override
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._command(False, self.coordinator.async_send_standby)
 

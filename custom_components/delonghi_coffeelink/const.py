@@ -1,7 +1,5 @@
 """Constants for the DeLonghi Coffee Link integration."""
 
-from __future__ import annotations
-
 DOMAIN = "delonghi_coffeelink"
 MANUFACTURER = "De'Longhi"
 
@@ -233,6 +231,16 @@ MONITOR_PROPERTY_CANDIDATES = ["d302_monitor_machine", "d302_monitor"]
 # Generous on purpose - it must clear a poll, the retry budget and a tolerated
 # run of transient failures without ever flapping.
 MONITOR_MAX_AGE = 6 * DEFAULT_SCAN_INTERVAL  # seconds
+
+# The same limit for machines without a monitor keepalive (keeps_monitor_session
+# False). They publish on their own schedule: an Eletta Explore was measured at
+# one status every 4-5 minutes, so the limit above would blank Machine Status
+# between any two perfectly regular publishes. Three missed ones are silence.
+MONITOR_MAX_AGE_UNPROMPTED = 900  # seconds
+
+# How long a machine has to be off the account's own machine list before it is
+# removed from Home Assistant. One incomplete answer must not cost a device.
+MACHINE_REMOVAL_DELAY = 3600  # seconds
 
 # How long the cloud's connection_status is trusted enough to REFUSE a command.
 # The status only refreshes on a successful poll, so a cloud outage or a broken

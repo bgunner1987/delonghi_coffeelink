@@ -1,0 +1,251 @@
+{
+  "entity": {
+    "binary_sensor": {
+      "decalcification_needed": {
+        "default": "mdi:coffee-maker"
+      },
+      "filter_change_needed": {
+        "default": "mdi:filter-variant"
+      },
+      "waste_container_full": {
+        "default": "mdi:delete-empty"
+      },
+      "water_tank_empty": {
+        "default": "mdi:water-off"
+      }
+    },
+    "button": {
+      "dump_recipes": {
+        "default": "mdi:bug-outline"
+      },
+      "set_profile": {
+        "default": "mdi:account"
+      },
+      "standby": {
+        "default": "mdi:power-standby"
+      },
+      "start_americano": {
+        "default": "mdi:coffee"
+      },
+      "start_brew_over_ice": {
+        "default": "mdi:coffee"
+      },
+      "start_caffelatte": {
+        "default": "mdi:coffee"
+      },
+      "start_cappuccino": {
+        "default": "mdi:coffee"
+      },
+      "start_cappuccino_doppio": {
+        "default": "mdi:coffee"
+      },
+      "start_cappuccino_reverse": {
+        "default": "mdi:coffee"
+      },
+      "start_coffee": {
+        "default": "mdi:coffee"
+      },
+      "start_coffee_pot": {
+        "default": "mdi:coffee-maker"
+      },
+      "start_cortado": {
+        "default": "mdi:coffee"
+      },
+      "start_doppio": {
+        "default": "mdi:coffee"
+      },
+      "start_double_espresso": {
+        "default": "mdi:coffee"
+      },
+      "start_espresso": {
+        "default": "mdi:coffee"
+      },
+      "start_espresso_macchiato": {
+        "default": "mdi:coffee"
+      },
+      "start_flat_white": {
+        "default": "mdi:coffee"
+      },
+      "start_hot_milk": {
+        "default": "mdi:cup"
+      },
+      "start_hot_water": {
+        "default": "mdi:water"
+      },
+      "start_latte_macchiato": {
+        "default": "mdi:coffee"
+      },
+      "start_long_black": {
+        "default": "mdi:coffee"
+      },
+      "start_long_coffee": {
+        "default": "mdi:coffee-outline"
+      },
+      "start_mug_to_go": {
+        "default": "mdi:coffee-to-go"
+      },
+      "start_tea": {
+        "default": "mdi:tea"
+      },
+      "stop": {
+        "default": "mdi:stop"
+      },
+      "wake": {
+        "default": "mdi:power"
+      }
+    },
+    "sensor": {
+      "cloud_session_app_id": {
+        "default": "mdi:key-chain"
+      },
+      "connection_status": {
+        "default": "mdi:cloud"
+      },
+      "descale_status": {
+        "default": "mdi:water-pump"
+      },
+      "grounds_counter": {
+        "default": "mdi:dots-grid"
+      },
+      "last_captured_command": {
+        "default": "mdi:radar"
+      },
+      "last_connected": {
+        "default": "mdi:clock-outline"
+      },
+      "machine_status": {
+        "default": "mdi:coffee-maker"
+      },
+      "monitor_published": {
+        "default": "mdi:cloud-clock-outline"
+      },
+      "software_version": {
+        "default": "mdi:chip"
+      },
+      "total_americano": {
+        "default": "mdi:coffee"
+      },
+      "total_beverages": {
+        "default": "mdi:counter"
+      },
+      "total_brew_over_ice": {
+        "default": "mdi:coffee"
+      },
+      "total_caffelatte": {
+        "default": "mdi:coffee"
+      },
+      "total_cappuccino": {
+        "default": "mdi:coffee"
+      },
+      "total_cappuccino_doppio": {
+        "default": "mdi:coffee"
+      },
+      "total_cappuccino_reverse": {
+        "default": "mdi:coffee"
+      },
+      "total_coffee": {
+        "default": "mdi:coffee"
+      },
+      "total_coffee_pot": {
+        "default": "mdi:coffee-maker"
+      },
+      "total_cold_brew_bev": {
+        "default": "mdi:snowflake"
+      },
+      "total_cortado": {
+        "default": "mdi:coffee"
+      },
+      "total_descales": {
+        "default": "mdi:water-pump"
+      },
+      "total_doppio": {
+        "default": "mdi:coffee"
+      },
+      "total_espresso": {
+        "default": "mdi:coffee"
+      },
+      "total_espresso_alt": {
+        "default": "mdi:coffee"
+      },
+      "total_espresso_macchiato": {
+        "default": "mdi:coffee"
+      },
+      "total_filters_used": {
+        "default": "mdi:filter"
+      },
+      "total_flat_white": {
+        "default": "mdi:coffee"
+      },
+      "total_hot_milk": {
+        "default": "mdi:cup"
+      },
+      "total_hot_water": {
+        "default": "mdi:water"
+      },
+      "total_iced_bev": {
+        "default": "mdi:snowflake"
+      },
+      "total_latte_macchiato": {
+        "default": "mdi:coffee"
+      },
+      "total_long_black": {
+        "default": "mdi:coffee"
+      },
+      "total_long_coffee": {
+        "default": "mdi:coffee"
+      },
+      "total_milk_drinks": {
+        "default": "mdi:cup"
+      },
+      "total_mug_bev": {
+        "default": "mdi:coffee-to-go"
+      },
+      "total_mug_cold": {
+        "default": "mdi:coffee-to-go"
+      },
+      "total_mug_hot": {
+        "default": "mdi:coffee-to-go"
+      },
+      "total_mug_iced_bev": {
+        "default": "mdi:snowflake"
+      },
+      "total_mug_to_go": {
+        "default": "mdi:coffee-to-go"
+      },
+      "total_other_beverages": {
+        "default": "mdi:counter"
+      },
+      "total_tea": {
+        "default": "mdi:tea"
+      },
+      "total_water": {
+        "default": "mdi:cup-outline"
+      },
+      "water_filter_quantity": {
+        "default": "mdi:water-check"
+      },
+      "water_hardness": {
+        "default": "mdi:water-percent"
+      },
+      "water_total_quantity": {
+        "default": "mdi:water"
+      }
+    },
+    "switch": {
+      "power": {
+        "default": "mdi:coffee-maker"
+      }
+    }
+  },
+  "services": {
+    "start_beverage": {
+      "service": "mdi:coffee"
+    },
+    "stop_beverage": {
+      "service": "mdi:stop"
+    },
+    "send_raw_command": {
+      "service": "mdi:code-braces"
+    }
+  }
+}

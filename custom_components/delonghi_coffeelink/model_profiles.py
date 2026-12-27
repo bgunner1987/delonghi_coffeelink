@@ -16,9 +16,8 @@ its ``matches()`` rule and (if it needs the learn-and-replay path) set
 ``learns_from_app = True``. Nothing else in the integration has to change.
 """
 
-from __future__ import annotations
-
 import time
+from typing import override
 
 from .command_builder import (
     build_and_encode,
@@ -62,6 +61,7 @@ class ModelProfile:
 
     @classmethod
     def matches(cls, oem_model: str) -> bool:
+        """Match on the OEM model the cloud reports."""
         return False
 
     def beverage_value(
@@ -76,8 +76,10 @@ class ModelProfile:
         return build_and_encode(beverage_id, action)
 
     def wake_value(self, learned_frame: str | None) -> str | None:
-        """Return the base64 wake/power-on value, or ``None`` if a learned frame
-        is required but not available yet."""
+        """Return the base64 wake/power-on value.
+
+        ``None`` if a learned frame is required but not available yet.
+        """
         return build_wake_encoded()
 
     def standby_value(self, signature: bytes | None) -> str | None:
@@ -118,10 +120,14 @@ class SoulProfile(ModelProfile):
     keeps_monitor_session = True
 
     @classmethod
+    @override
     def matches(cls, oem_model: str) -> bool:
+        """Match on the OEM model the cloud reports."""
         return oem_model.startswith("DL-millcore")
 
+    @override
     def monitor_session_value(self) -> object | None:
+        """Return the keepalive value the machine answers to."""
         return int(time.time())
 
 
@@ -165,24 +171,32 @@ class ElettaProfile(ModelProfile):
     uses_cloud_session = True
 
     @classmethod
+    @override
     def matches(cls, oem_model: str) -> bool:
+        """Match on the OEM model the cloud reports."""
         return oem_model.startswith(ELETTA_OEM_PREFIX)
 
+    @override
     def beverage_value(
         self, beverage_id: int, action: int, learned_frame: str | None
     ) -> str | None:
+        """Replay the learned frame; the machine ignores synthesized ones."""
         if learned_frame is not None:
             return replay_with_timestamp(learned_frame)
         return None
 
+    @override
     def wake_value(self, learned_frame: str | None) -> str | None:
+        """Replay the learned power-on frame."""
         if learned_frame is not None:
             return replay_with_timestamp(learned_frame)
         return None
 
+    @override
     def standby_value(self, signature: bytes | None) -> str | None:
-        """Standby is synthesized even on learn-and-replay models (the app has
-        no power-off control to capture), but the Eletta ignores power frames
+        """Synthesize the standby frame and append the learned signature.
+
+        The app has no power-off control to capture, but the Eletta ignores power frames
         without the per-device signature - so it is appended from any learned
         frame. ``None`` until a frame carrying the signature has been learned.
         """
@@ -190,6 +204,7 @@ class ElettaProfile(ModelProfile):
             return None
         return build_standby_encoded(signature)
 
+    @override
     def profile_value(
         self, profile_id: int, signature: bytes | None, timestamp: int | None = None
     ) -> str | None:
